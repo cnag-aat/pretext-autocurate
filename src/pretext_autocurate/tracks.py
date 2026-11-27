@@ -395,14 +395,22 @@ def busco_tracks(hits, hap_of, out_dir, min_pair_genes=2, max_pairs=30):
     return out
 
 
-def add_tracks(map_path, files, out_path, pretextgraph=None):
+def add_tracks(map_path, files, out_path, pretextgraph=None, widen=None):
     """Write a copy of the map with the given tracks ({graph name: bedgraph or BED file})
-    using PretextGraph. BED files (three columns) get a value of 1. Returns out_path.
+    using PretextGraph. BED files (three columns) get a value of 1000 (the 0-1000 scale PretextView draws): PretextGraph averages each
+    pixel and stores an integer, so with 1 a pixel partly covered came out 0 (icLarUrsu, Red: 3.5%
+    of pixels non-zero for 58% of the bases); with 1000 a pixel shows its share covered. Returns
+    out_path.
 
     PretextGraph appends graphs and leaves the compressed header as it was, so the edits of a
     savestate apply unchanged; the savestate hash also covers the file name, though, so the
-    caller saves a savestate for the new file too."""
+    caller saves a savestate for the new file too.
+
+    `widen`: {graph name: bp}, BED intervals shorter than that are widened around their middle
+    to it (for display only). Not needed for 'gap': PretextGraph stores a track of that name as
+    its gap type (1 where there is a gap) whatever the values."""
     exe = find_x86_tool("PretextGraph", pretextgraph)
+    widen = widen or {}
     if exe is None:
         raise RuntimeError("PretextGraph not found (PATH, conda env 'pretext-autocurate-x86'); install it with "
                            "CONDA_SUBDIR=osx-64 conda create -n pretext-autocurate-x86 -c conda-forge -c bioconda pretextgraph")
@@ -412,14 +420,20 @@ def add_tracks(map_path, files, out_path, pretextgraph=None):
             continue
         with _open(path) as f:
             first = next((l for l in f if l.strip() and not l.startswith(("#", "track"))), "")
-        if len(first.split()) == 3:                 # BED: give every interval the value 1
-            bg = path + ".bedgraph"                 # PretextGraph wants a value column
+        if len(first.split()) == 3:                 # BED: every interval 1000 (share of a pixel, 0-1000)
+            w = int(widen.get(name, 0))
+            bg = path + (f".w{w}" if w else "") + ".k.bedgraph"     # PretextGraph wants a value column
             if not os.path.exists(bg):
-                with _open(path) as f, open(bg, "w") as o:
+                with _open(path) as f, open(bg + ".tmp", "w") as o:
                     for line in f:
                         c = line.split()
-                        if len(c) >= 3:
-                            o.write(f"{c[0]}\t{c[1]}\t{c[2]}\t1\n")
+                        if len(c) >= 3 and not line.startswith(("#", "track", "browser")):   # gaps.bed: '#len' lines
+                            a, b = int(c[1]), int(c[2])
+                            if b - a < w:
+                                m = (a + b) // 2
+                                a, b = max(0, m - w // 2), m + w - w // 2
+                            o.write(f"{c[0]}\t{a}\t{b}\t1000\n")
+                os.replace(bg + ".tmp", bg)
             path = bg
         k += 1                                      # one run adds them all: -t1 file -n1 name, -t2 ...
         args += [f"-t{k}", path, f"-n{k}", name]

@@ -8,6 +8,7 @@ dependencies:
   - numpy>=1.24
   - minimap2>=2.26      # optional at run time: only for --fasta (haplotype alignment)
   - miniprot>=0.13      # optional at run time: only for --busco-lineage
+  - pysam>=0.22         # optional at run time: only for --bam (long reads: haplotypes at copies, coverage)
   - pip
   - pip:
       - -e .

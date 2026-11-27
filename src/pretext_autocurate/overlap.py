@@ -295,14 +295,14 @@ def resolve_overlaps(raw, vt, fasta=None, minimap2=None, threads=4, group=None, 
         tr, kp = (A, B) if vt.scaffold_npix[o.a] >= vt.scaffold_npix[o.b] else (B, A)
         (ts, tsi), (ks, _) = side(*tr), side(*kp)
         D_bp = o.overlap_px * raw.bp_per_pix
-        rec = dict(ov=o, trim=tr, keep=kp, tside=ts, kside=ks, al=None, apply=False, q=None, cut_bp=None, exact=[])
+        rec = dict(ov=o, trim=tr, keep=kp, tside=ts, kside=ks, al=None, apply=False, q=None, cut_bp=None, exact=[],
+                   tsi=tsi)
         why = ""
         if fa is None or mm is None:
             why = "no --fasta (or no minimap2): proposed, the sequence decides where the copy ends"
         else:
             al = align_overlap(fa, ts, ks, int(1.5 * D_bp + 20 * raw.bp_per_pix), minimap2=mm, threads=threads)
             rec["al"] = al
-            pa, pb = int(vt.scaffold_start[tr[0]]), int(vt.scaffold_start[tr[0]] + vt.scaffold_npix[tr[0]] - 1)
             if al is None:
                 why = "the two ends do not align in the expected orientation: proposed"
             elif al.aligned_bp < 0.5 * al.copy_bp or al.divergence > 0.05:
@@ -313,25 +313,36 @@ def resolve_overlaps(raw, vt, fasta=None, minimap2=None, threads=4, group=None, 
             elif abs(al.copy_bp - D_bp) > 0.3 * D_bp:
                 why = (f"copy {al.copy_bp / 1e6:.2f} Mb in the sequence but {D_bp / 1e6:.2f} Mb on the map "
                        "(repeats or duplications in the copy): proposed")
+                rec["len_mismatch"] = D_bp          # the reads may say which end is right (curate)
             else:
-                cut_bp = ts.edge + al.copy_bp if ts.head else ts.edge - al.copy_bp
-                q = int(raw.scaffold_start[tsi]) + int(round(cut_bp / raw.bp_per_pix)) - 1
-                if not pa <= q < pb:
-                    why = "the copy covers the whole piece: proposed"
-                else:
-                    rec.update(apply=True, q=q, cut_bp=cut_bp)
-                    rec["exact"].append(dict(kind="cut", scaffold=ts.name, px_bp=int((raw.rel_coord[q] + 1) * G / N),
-                                             bp=cut_bp, partner="", partner_bp=0, method="alignment",
-                                             evidence=f"copy of {ks.name} ends here ({al.divergence:.2%} divergence)"))
-                    if al.keep_switch is not None:
-                        rec["exact"].append(dict(
-                            kind="switch", scaffold=ks.name, px_bp=int(ks.edge), bp=al.keep_switch + 1, partner=ts.name,
-                            partner_bp=al.trim_switch + 1, method="alignment",
-                            evidence=f"{al.match_bp:,} identical bases around the switch; {ks.name} "
-                                     f"{'start' if ks.head else 'end'} to {ts.name} past its copy"))
+                why = apply_overlap_cut(raw, vt, rec, tsi)
         rec["why"] = why
         out.append(rec)
     return out
+
+
+def apply_overlap_cut(raw, vt, rec, tsi, evidence=None):
+    """Apply rec's cut where its alignment says the copy ends (rec['al'].copy_bp from the trimmed
+    end), with its exact rows (cut, gapless switch). `tsi`: the trimmed input scaffold's index.
+    Returns '' or why it cannot be applied."""
+    al, ts, ks, tr = rec["al"], rec["tside"], rec["kside"], rec["trim"]
+    N, G = float(raw.npix), float(raw.total_len)
+    pa, pb = int(vt.scaffold_start[tr[0]]), int(vt.scaffold_start[tr[0]] + vt.scaffold_npix[tr[0]] - 1)
+    cut_bp = ts.edge + al.copy_bp if ts.head else ts.edge - al.copy_bp
+    q = int(raw.scaffold_start[tsi]) + int(round(cut_bp / raw.bp_per_pix)) - 1
+    if not pa <= q < pb:
+        return "the copy covers the whole piece: proposed"
+    rec.update(apply=True, q=q, cut_bp=cut_bp)
+    rec["exact"].append(dict(kind="cut", scaffold=ts.name, px_bp=int((raw.rel_coord[q] + 1) * G / N),
+                             bp=cut_bp, partner="", partner_bp=0, method=evidence or "alignment",
+                             evidence=f"copy of {ks.name} ends here ({al.divergence:.2%} divergence)"))
+    if al.keep_switch is not None:
+        rec["exact"].append(dict(
+            kind="switch", scaffold=ks.name, px_bp=int(ks.edge), bp=al.keep_switch + 1, partner=ts.name,
+            partner_bp=al.trim_switch + 1, method="alignment",
+            evidence=f"{al.match_bp:,} identical bases around the switch; {ks.name} "
+                     f"{'start' if ks.head else 'end'} to {ts.name} past its copy"))
+    return ""
 
 
 def overlap_evidence(rec, bpp):

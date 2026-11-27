@@ -2519,3 +2519,296 @@ Curator's review of the level 1 savestates (2026-11-20).
   within 1.5 Mb of it inside a contig, moves there (exact base from the two alignments, a cut row in
   breaks.tsv); the gap becomes a site between the stretch and the far side, invert_tip when the
   stretch aligns to the far sides
+
+
+## 2026-11-24: long reads at copies (`run --bam`, reads.py)
+
+Curator: supply the long-read BAM (minimap2, no MAPQ filter) as evidence: make the coverage track
+when the map has none, and at candidate haplotigs / duplications count how many haplotypes the
+reads show. Read depth alone does not decide on icLarUrsu: the scaffold_11 gap at 54.11 Mb (849 kb
+on each side, 0.77% divergence; the tool closes it, the curated assembly kept both) sits at 0.93 /
+0.88 of normal, and the curated haplotig overlaps scaffold_16 / 22 and scaffold_32 / 14 at 0.93 /
+0.91 and 1.02 / 1.00. The other genomes' gap copies mostly drop to 0.4-0.6 (xgTylRafi) or are
+two-haplotype maps where MQ0 reads split three ways. icLarUrsu reads: ONT R10.4.1 SUP (one of 3
+runs: 64 Gb pass, N50 33 kb, modal Q22-23, the last ~30 h at Q10-15); ~100x if the runs match.
+
+Method, after reading Clair3, LongPhase, WhatsHap, Flagger, Secphase, NucFreq and Paraphase
+(none counts more than two haplotypes or keeps MAPQ 0 by default; Paraphase's "realign every
+copy's reads to one copy, haplotypes = copy number" is the model):
+- copy sites: SNVs of minimap2 asm20 --cs between the two copies (heaviest collinear chain);
+  dropped within 5 bp of an indel, in clusters of 3 in 10 bp, and for ONT next to homopolymers >= 3;
+- every read at either copy (primary + supplementary, any MAPQ, mean read Q >= 15 ONT / 20 HiFi,
+  base Q >= 15 / 20) votes A's or B's base at each site; >= 5 votes and >= 80% / 90% agreement
+  makes it a read of A's or B's haplotype wherever it was aligned (misplaced reads count right);
+- haplotypes per copy = such reads per site / haploid depth (flank depth / 2: primary assembly);
+- het SNVs inside each copy (copy sites excluded; AF 0.25 ONT / 0.2 HiFi, >= 3 reads, depth >= 8,
+  ONT on both strands) against the flanks';
+- haplotypic (one each, copies not as heterozygous as the flanks: <= 40%), duplication (two each),
+  collapsed (more than 2.6 at a copy), else unclear; too few sites (< 5) or no reads: no call.
+Acting (single rules pass): a duplication or collapse un-applies an overlap cut, keeps a gap
+open (gap_copy row, no switch), and un-tags a Haplotig (vertPaint); haplotypic confirms. Every
+call's counts go in the row (`reads: ...`). allhaps: coverage track only for now (MQ0 reads split
+between three copies there; needs the homolog in the count).
+
+Tests (tests/test_reads.py, minimap2 + pysam, ~15 s): toy primary assembly, copy A | gap | copy B
+at 1%, HiFi-like reads from two haplotypes: haplotypic 1.2 / 1.1 haplotypes, no het sites in the
+copies (flanks 19.6 per 10 kb); duplication 1.8 / 1.7, 20-21 per 10 kb; collapsed 1.9 / 6.0;
+the gap kept / closed through `curate._reads_at_gaps`; coverage track exact per pixel.
+icLarUrsu without --bam: decisions identical. With a toy BAM (reads cut from the assembly itself at
+scaffold_11 52.2-56.0 Mb, so each copy has its own reads): the gap stays open (duplication, 2.5 /
+2.2), every other row unchanged apart from "reads: none here"; +40 s.
+Environment: the code runs on conda base python3 (numpy); pysam installed there with pip, and in
+env pretext-autocurate (environment.yml) with conda.
+Next: the real sliced ONT BAM on icLarUrsu (scaffold_11, 16/22, 14/32 and a control); check the
+ONT thresholds on it; then allhaps (three copies: A, B and the homolog).
+
+Long reads at joins (curator, same day): curators are asked whether long reads support a join.
+`reads.join_count`: reads near one end whose consecutive alignments (primary + supplementary, SA
+tag, in read order) leave that piece through that end and enter the other piece through its end,
+counted once per read; unique support needs both alignments MAPQ >= 20 and >= 3 kb (a read through
+a repeat shows the ends are compatible, not that they belong together: counted apart as weak);
+reads linking the two ends another way round are counted too. Piece ends are exact at scaffold
+ends, snapped to the gap within 1.5 px at a cut, else tolerant by 1.5 px (pixel-derived). Cut
+points: reads aligned straight across (unique, >= 3 kb each side) or split across as assembled.
+Output: OUT.junctions.tsv for every junction of the output layout (both modes, every level of a
+sweep, counts cached); single-mode join and cut rows get a `long reads: ...` note. Nothing acts on
+it yet: first see what real ONT data gives (e.g. whether split reads at YaHS gaps are common).
+Toy (tests/test_reads.py TestJoins, X + revcomp(Y) genome): 11 unique split reads for scaffold_1
+tail to scaffold_2 tail, 0 for the wrong orientation, 0 across a misjoined gap, 17 straight across
+a right one.
+
+## 2026-11-25: --bam on real ONT reads (icLarUrsu)
+
+seed/fixtures/icLarUrsu.candidates.bam: two ONT R10.4.1 SUP runs, minimap2 2.31 -ax lr:hq
+--secondary=no, merged (the second run's read group renamed PBC08546-703017EE by samtools merge),
+sliced to scaffold_11 52.2-56.0, scaffold_16 0-7.4, scaffold_22 15.8-end, scaffold_14 0-10.2,
+scaffold_32, and scaffold_1 20-22 Mb as a control; 161,510 records, 1.9 GB.
+- First run: the depth from the pair's flanks misled. Flanks in this assembly are often haplotigs
+  themselves (scaffold_11 54.97-55.9 and scaffold_22 15.8-16.4 Mb at depth 36-39, half of the
+  control's 69), so scaffold_14 / 32 came out 1.5 / 1.5 "unbalanced" against a 110 kb flank at 56.
+  Now `reads.diploid_depth`: window depths over the whole assembly (dense windows when the BAM is
+  sliced), log2 histogram, the higher of two peaks a factor 2 apart (`--read-depth` to give it).
+  It must count only the reads the haplotype counts use (mean Q >= 15): with every read the
+  control is 84, without the reads under Q15 (the end of an ONT run) 69. Estimate here: 66.
+- Background heterozygosity: haplotypic copies show 6-11 het SNVs per 10 kb from ONT errors alone,
+  diploid sequence 37-156 (control 156). Flanks now count only at diploid depth (0.75-1.3x) and
+  next to the aligned copies (a candidate's search window had put one on scaffold_14 7.5 Mb, at
+  14.9 per 10 kb, which made scaffold_32 'unclear'); het compared above a floor (ONT 10, HiFi 2).
+- Copies of 1 Mb or more are also classed per 500 kb window.
+Results (full single pass, level 0.5, --bam; 8.6 min against 6.8 without; actions identical):
+  scaffold_11 gap 54.11 Mb   haplotypic 1.0 / 0.9, het 8.0 / 8.5 against 36.7: closing it is right
+                             (the curated assembly kept both copies)
+  scaffold_16 / 22 overlap   haplotypic 1.0 / 1.0, 11 of 11 windows (curator: haplotig)
+  scaffold_14 / 32 overlap   haplotypic 1.0 / 1.0, 11 of 13 windows; still proposed (copy 9.12 Mb
+                             in the sequence against 6.13 on the map); the reads' windows put the
+                             copy at scaffold_14 0-6.5 Mb, so the map was right
+  scaffold_32 haplotig       haplotypic 1.0 / 1.0, 10 of 11 windows (curator: kept as haplotig)
+Joins: the scaffold_22 end -> scaffold_16 6.30 Mb join has 1 unique split read, and the cut at
+6.32 Mb 38 reads straight across. Expected at an overlap: reads of the haplotype that crosses the
+join align on through the other copy (0.75% apart) rather than splitting, so overlap joins show as
+straight reads at the cut. Haplotig cuts now say so instead of "against the cut". The other 37
+junctions lie outside the slice (no reads).
+Next: allhaps (three copies); maybe let the reads' windows place the copy end where sequence and
+map disagree (scaffold_14).
+
+Where a copy ends, from the reads (same day, curator: "build it"). scaffold_14 / 32 stayed a
+proposal because the sequence put the copy's end at 9.12 Mb on scaffold_14 and the map at 6.13.
+The reads along scaffold_14 settle it: one haplotype (depth 36-58, het near the error floor) from
+its start to 9.25 Mb, then diploid (63-71, 76-152 per 10 kb); scaffold_32 is one haplotype to its
+end. The map's line sees only the part with a counterpart in scaffold_32 (whose last Mb aligns
+twice in scaffold_14, at 6.73-7.62 and 8.21-9.12). Earlier I had read it the other way, from copy
+sites only, which stop where scaffold_32 does.
+`Reads.copy_end`: 250 kb windows inwards from the trimmed end; a window is diploid at depth >= 0.8
+of the diploid depth and het >= 2.5x the floor; the copy ends at the first of two diploid windows
+in a row (single windows are noisy: scaffold_14 8.50-8.75 at 81 / 39). curate._reads_copy_end:
+only for overlaps proposed for that length disagreement whose reads are haplotypic; an end
+fitting [switch - 350 kb, switch + 100 kb] is taken: the sequence's -> applied
+(`overlap.apply_overlap_cut`, factored out of resolve_overlaps; breaks.tsv method "alignment, end
+confirmed by reads"); the map's -> stays proposed (no exact base). scaffold_16 independently: switch
+at 6.25 Mb, the cut at 6.32 Mb.
+icLarUrsu (full pass, --bam): scaffold_14 cut at 9,115,715, scaffold_32 end joined gapless to
+scaffold_14 from 9.12 Mb, scaffold_14's first 9.12 Mb tagged Haplotig of scaffold_32 (before:
+scaffold_32 a Haplotig of scaffold_14). The curator cut scaffold_14 at 3.7 Mb and kept scaffold_32,
+which by the reads leaves 3.7-9.1 Mb of one haplotype in the primary next to its other haplotype.
+The join step also flags rejoining the cut-off piece to the rest (low; 1 unique split read, 14 the
+other way round). Cut at 9.12 Mb: 30 reads straight across (the copy's own haplotype).
+Toy: tests/test_reads.py test_copy_end (switch at the end of a 60 kb copy, 20 kb windows).
+tools/bam_regions.py: regions to slice the full BAM to for a laptop, from a single-mode
+decisions.tsv (copy pairs + 500 kb flanks, candidate haplotigs and their partners, +-200 kb at
+cuts and join ends, the middle 2 Mb of the 3 largest scaffolds as depth controls), merged.
+icLarUrsu: seed/fixtures/icLarUrsu.slice_regions.bed, 73 regions, 132 Mb (about 9 GB of BAM);
+`samtools view -M -L` uses the index.
+
+## 2026-11-26: phasing at copies (curator: "would phasing sharpen the results?")
+
+(1) Phased het sites. `het_scan` candidates (allele fraction, strands) are linked to neighbours
+(`_link`, LongPhase's idea in a few lines: two candidates up to 3 apart are linked when >= 4 reads
+cover both and <= 15% of them go against the majority relation, parallel or crossed); only linked
+sites count (`phased`), and the largest linked block's phases are kept (`_block_signs`).
+On ONT R10 SUP this hardly changes the counts: nearly every candidate links (control 168.3 ->
+168.2, scaffold_16 flank 52.3 -> 51.8, one-haplotype copies 3.2 -> 2.9 and 3.5 -> 3.4 per 10 kb,
+500 kb windows). So the residual variation inside one-haplotype copies is real (paralog reads,
+small collapses), not read error, and the "noisy" windows on scaffold_14 (5.5-5.75 Mb: 71 linked
+sites per 10 kb in a block of 1,006; 8.5-8.75: 37) hold two haplotypes over short stretches. The
+verdicts, copy_end and the diploid flanks now use phased counts (platform-independent; HiFi's
+floor was a guess).
+(2) Allelic continuity (`Reads.continuity`, `copy_ends`, `Continuity`). At each end of an aligned
+copy that opens onto other sequence (not a scaffold end, not facing the other copy across a gap,
+no gap right there): 60 kb past the end are phased; reads crossing the end carry copy A's or
+copy B's bases at the copy sites within 50 kb of it (votes from both copies' alignments, by read
+name: a crossing read may run straight on through one copy or split). allelic: one flank
+haplotype goes on into each copy (>= 3 reads each, 4:1); same: both into one copy. A haplotypic
+call with only `same` ends becomes unclear; with allelic ends it says "shown by phasing"; a
+duplication with only allelic ends says so.
+icLarUrsu (first BAM):
+  scaffold_16 / 22 at the cut (6.32 Mb): allelic, 29 reads of one flank haplotype carry scaffold_16's
+    copy, 8 of the other scaffold_22's: the copies are the two alleles of this locus.
+  scaffold_11 gap, right end (54.96 Mb): allelic (4 / 12). Left end (53.29 Mb): both flank
+    haplotypes carry copy A (4 and 14 reads): the alleles part later than the alignment starts
+    (copy A's first stretch is shared sequence, copy B's matching start neither haplotype's).
+  Ends where the sequence past them is still one haplotype give no phase block (scaffold_16 0.98,
+    scaffold_22 17.68, scaffold_14 6.18 Mb): right, nothing to phase. scaffold_14's diploid
+    sequence starts at 9.25 Mb, past the copy sites (whose chain stops at 6.18), so it is not tested.
+Toys: haplotypic gap -> allelic ends, no same; duplication -> same, no allelic.
+Cost: 76-107 s per large pair (6 Mb copies) against 31-44 s before.
+icLarUrsu, second BAM (seed/fixtures/icLarUrsu.candidates2.bam, 7.6 GB, the 73 regions of
+icLarUrsu.slice_regions.bed): full pass 10.6 min (6.8 without --bam); actions as without --bam
+except scaffold_14 / 32 (cut at 9.12 Mb, as with the first BAM).
+Copy calls (7 pairs with copy sites): scaffold_16 / 22, scaffold_11, scaffold_14 / 32 as above;
+scaffold_2 gap 64.77 Mb (26 kb): copy A carried by 0.0 haplotypes, B by 0.8 (A is neither
+haplotype's: closing it is still right); scaffold_73, 85, 86 collapsed / unclear (repeat-like
+coverage, Unlocs either way). The other candidate haplotigs have no copy sites (their sequence is
+not a copy of the partner's), so no read call.
+Long reads against applied cuts (unique reads straight across, diploid depth 66):
+  scaffold_1 71.92 Mb 46, 113.28 Mb 40; the junction the tool made (104.1 -> 71.9 Mb) 0 reads: the
+    rearrangement of scaffold_1 71.9-113.3 Mb looks wrong.
+  scaffold_13 inversion 39.73-46.14 Mb: 24 / 31 straight across its ends, and 28 split reads join
+    39.73 to the segment inverted: both orientations, a heterozygous inversion (rule: flag, not edit).
+  scaffold_2 20.74 Mb: 8 straight across, 4 split reads join 20.74 to 21.60 Mb directly: the 0.87 Mb
+    between is in one haplotype only (heterozygous insertion / deletion), not a misjoin.
+All 14 flagged cuts have 21-75 reads straight across (rightly not applied).
+Not acted on: reads only annotate cuts and joins. Candidate rule: a cut on contact alone with
+reads straight across at about haploid depth or more is not made; both orientations at an inversion
+-> flag (heterozygous).
+
+## 2026-11-26 (later): long reads veto cuts made on contact alone
+
+Curator: reads straight across a cut stop the tool from making it. `curate._veto_cut` on misjoin
+and weak-junction cuts, `_inversion_reads` on applied inversions; haplotig, overlap, fill and
+displaced-stretch cuts are not vetoed (the copy's own haplotype runs on through them; displaced
+stretches not yet covered). Count: at a gap, unique reads straight across or split as assembled;
+elsewhere the fewest straight across any point within 1.5 px (`reads.straight_min`: a pixel-placed
+cut sits up to a pixel off a chimeric junction, where reads run straight through on either side).
+Threshold: a quarter of the local rate, the median straight across points within 150 kb (about 50
+in icLarUrsu diploid sequence at depth 66), at least 5. Tried first: a quarter of the diploid depth
+(17: missed scaffold_13's 15, since only ~3/4 of reads span with 3 kb anchors); then a quarter of
+the most nearby (78-114 from collapsed repeats near scaffold_13: missed both).
+An inversion vetoed with >= 3 split reads joining the reversed junctions is flagged heterozygous.
+Bug fixed: the join cache key left out End.tol, so a strict count could answer a tolerant query
+(scaffold_13's reversed junction read 0 instead of 28 in the junctions table).
+icLarUrsu (candidates2.bam), changes against the run without the veto:
+  scaffold_1 71.92 Mb (46 across the gap, median 42) and 113.28 Mb (fewest 17 at 113.29, median
+    47): not cut; the 71.9-113.3 Mb rearrangement is gone. 104.11 Mb (0 reads) still cut.
+  scaffold_13 39.73-46.14 Mb: 15 / 15 straight across (medians 49 / 48), 28 split joining the
+    reversed left junction: flag_invert, heterozygous.
+  scaffold_2 20.74 Mb (fewest 5, median 30) and scaffold_8 stay cut.
+Review copy: out_review_icLarUrsu_bam/ (icLarUrsu.pretext, savestate_bam = this run,
+savestate_noveto = the run before, TSVs).
+
+## 2026-11-26 (afternoon): curator review of the icLarUrsu --bam run
+
+Curator on the read veto: "contacts look better rearranging but reads support not doing so":
+leave scaffold_1 to a human. MAPQ belongs to a whole alignment, and one that runs from unique
+sequence into a repeat keeps a high MAPQ, so the read counts are not trusted as proof.
+- Red on icLarUrsu (score_paper/work_icLarUrsu/red/red.repeats.bed, 21 min under Rosetta):
+  1,027 Mb of 1,779 Mb masked. The windows of the contact-only cuts are 75-100% repeat; with 3 kb
+  outside repeats required on each side almost no read is left (scaffold_1 71.92 / 113.28: 0;
+  scaffold_13 inversion: 0 / 2 straight, 3 of 28 reversed split reads; scaffold_8 8.52 -> 17.91:
+  0 of 7). The reads neither support nor refute these points.
+- So the veto now means "left to the curator" (flag_cut / flag_invert), and the text says how
+  many reads have non-repeat anchors when a mask is given. `reads.RepeatMask` (--repeats BED or
+  --red): a split read is unique join support only with 3 kb outside repeats in each alignment;
+  straight-across counts likewise (`masked=` on Reads.join / across / straight_min).
+scaffold_8 8.52-17.91 Mb (cut at both ends, two possible destinations): a piece cut out on both
+  sides that nothing takes goes after the chromosomes (flag_unplaced), its best ends named
+  (start: scaffold_26 end 1.62, scaffold_19 start 1.47; end: scaffold_26 end 1.37); its flanks
+  rejoin as assembled when they are each other's best ends (8.52 -> 17.91, 7 split reads by MAPQ).
+  Flagged joins now name the runner-up ends (`Join.alts`, `find_joins(ranked=)`).
+scaffold_25 (10.6 Mb): haplotig_high on contact (coverage 0.73, partner scaffold_14 56.3 Mb at
+  0.76) but 195 px, over placement's 150 px limit, so the call was dropped and it went to the joins
+  (flag_join with scaffold_14's end). Haplotig calls on whole scaffolds of 150-400 px are now
+  tagged (attach_haplotig) and kept out of the joins. Sequence: 15% aligns in order (1.26%).
+scaffold_15 first contig (ptg000068l, 0-5.10 Mb): curator puts it near 21 Mb, inverted, with a
+  haplotig duplication nearby. The map shows its 5 Mb end meeting 21.3 Mb and its body in contact
+  with the 22-32 Mb block; a small square at 21.3-22 Mb. Not done by the tool: the place is inside
+  ptg000034l (no gap), the stretch scan skips scaffold-end stretches (tried allowing them: best
+  place 21.82 Mb strand -, but line 0.74 against home 0.92, far from the 3x needed; the first
+  2 Mb peak elsewhere), and placement's peak (anchor 18.46 Mb) is "not at a gap". Left flagged.
+
+Later: the scaffold_1 veto was an artifact. At the 71.90 Mb gap all 47 "straight across" reads
+(MAPQ 60) end their alignment 3.6-3.7 kb past the gap, inside a Red repeat, and go on elsewhere
+(SA, many at 10-20% mismatch); at 113.29 Mb all 17 have exactly 4.7 kb on the left side, likewise
+split. A pile of alignment ends at one place marks a breakpoint, not continuity. Rule
+(`reads._span`): on a side where the read is clipped by >= 1 kb, the alignment must reach 10 kb
+past the point to count as straight across (3 kb on an unclipped side). Now 3 and 1 reads: the
+cuts are made and the rearrangement goes ahead. scaffold_13's inversion ends keep 15 / 14 reads,
+and those are real (10-70 kb aligned on both sides, mostly unclipped, < 1% mismatch, most with
+>= 3 kb outside repeats on each side): still left to the curator.
+
+## 2026-11-26 (evening): tracks computed by default, and shown
+
+Curator: with --fasta, gaps, telomeres and repeats are always computed; with --bam, coverage; and
+the computed tracks are shown, so a disagreement with the map's own can be seen and either set
+switched off.
+- Gaps from the FASTA's runs of N in place of the map's track; Red by default (--no-red, or
+  --repeats BED; --red makes a missing Red an error); telo_scan as before; coverage from --bam in
+  place of the map's unless --bam-sliced (testing with a sliced BAM).
+- MAP.tracks.pretext (+ savestate) written by default whenever a track was computed
+  (--no-add-tracks). Names are PretextView's keyed ones (PretextView.cpp EXT_NAME_*, as CLAWS
+  writes them): 5p_telomere (5), 3p_telomere (3), gap (G), coverage (C), repeat_density (R), in
+  extension mode (X). A map track of exactly such a name is renamed map_NAME in the copy
+  (pretextio.rename_graphs: each track is its own record, name[64] + i32 per pixel).
+- PretextGraph stores a track named 'gap' as its gap type (1 where there is a gap), whatever the
+  values; BED intervals go in at 1000 (0-1000), so repeat_density shows the share of a pixel.
+- Reruns: the work directory keeps the computed tracks and remembers its FASTA (fasta.id: path,
+  size, mtime); another FASTA there removes Red's, telo_scan's and the gap caches, with a
+  warning. --keep-map-tracks gap,telomere,repeat,coverage|all computes none of those and uses the
+  map's (e.g. a .tracks.pretext from an earlier run); --telomere-from-map, --no-red and
+  --bam-sliced are the single-track forms.
+icLarUrsu: decisions identical to the run with --repeats; the review map now carries GAPs,
+ONTcov, TELOMERES (the map's) and gap, 5p_telomere, 3p_telomere, repeat_density (computed).
+scaffold_5 end: the map's TELOMERES reads 1013 in the last pixels, telo_scan 0; the sequence has
+no telomere repeat within 20 kb of either end (TTTGGGTTAG, TTAGG, TTAGGG, TCAGG, TTGGG), while
+scaffold_1 and 2 ends carry 20-29 kb of TTTGGGTTAG. scaffold_5 is not in the BAM slice: no read
+evidence at 81 Mb (gaps at 80.99 and 81.72 Mb around ptg000092l, 727 kb; 84-100% Red repeat
+there). The inversion detector calls nothing on scaffold_5.
+
+## 2026-11-27: read speed, integer coverage, icParCrui sweep, low-coverage inserts
+
+- Read queries faster, outputs bit-identical (icParCrui level 0.5: 39 min against 52, same
+  decisions): `_mean_q` by a lookup table (`_ERR_P`), qualities as `np.frombuffer`, window depth
+  by one `np.bincount` in place of `np.add.at`; het_scan keeps a compact record per read
+  (blocks, mismatching bases, low-quality positions) for phasing (`_bases_from`) instead of
+  fetching again, for regions up to `KEEP_READS_BP` (2 Mb).
+- Coverage track written as integers: PretextGraph misreads decimal bedgraph values (202.03 was
+  stored as 8594). `cli._bam_coverage` rewrites the bedgraph from the cached array on each run.
+  The map's coverage (CLAWS, bedtools genomecov) counts secondary alignments, so repeats read
+  ~1000x there (e.g. 31 primary + 17 supplementary + 990 secondary); ours counts primary and
+  supplementary only. Fixed in CLAWS on a branch (cnag-aat/CLAWS#26: `samtools view -F 0x100`).
+- `reads._copy_end`: a copy ends after three diploid windows in a row (two were sensitive to the
+  diploid depth estimate: icLarUrsu scaffold_14 moved 9.25 -> 5.25 Mb). icLarUrsu candidates3.bam:
+  decisions identical to candidates2. scaffold_5 81 Mb: no read crosses either gap in either
+  orientation; the inversion rests on Hi-C.
+- Fix: the displaced-stretch join text lacked quotes around 't' / 'h' (UnboundLocalError).
+- Curator (icParCrui): a low-coverage piece with contact at a gap whose sequence has no copy
+  (CopyCall "none", reads show no duplication or collapse) is sequence one haplotype carries:
+  inserted at higher levels. New level threshold `insert_cov_nocopy` (0.8, 0.8, 0.25); with a
+  copy, `cov_low` (0.8) applies as before.
+- icParCrui sweep with --apply-inserts against the curator's work in progress (savestate_12,
+  not final): inserts 10 / 12 / 14 / 32 / 48 at levels 0 / 0.25 / 0.5 / 0.75 / 1; curator
+  junctions reproduced 78 / 78 / 80 / 81 / 85 of 130; break precision / recall 17 / 4% to
+  23 / 9%; curator's small pieces inserted at their place 1 to 7 of 43 (18 more proposed there
+  as unlocs at level 1). To review: scaffold_84 and 693 go to scaffold_14 (curator: scaffold_7
+  at 5.60 Mb); seven haplotig calls the curator kept in chromosomes (scaffold_194, 238, 523,
+  667, 846, 643, 43). Most of the difference is the curator's 171 breaks (small haplotig
+  cut-outs inside contigs, inversions), which the tool flags but applies only at gaps.

@@ -10,6 +10,9 @@ requires-python = ">=3.10"
 license = {text = "PolyForm-Noncommercial-1.0.0"}
 dependencies = ["numpy>=1.24"]
 
+[project.optional-dependencies]
+reads = ["pysam>=0.22"]          # run --bam
+
 [project.scripts]
 pretext-autocurate = "pretext_autocurate.cli:main"
 

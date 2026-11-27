@@ -7,7 +7,7 @@ chromosome end and is never joined (telomeres also cluster and share repeats, wh
 strong end-to-end contact between different chromosomes). The outermost pixels of each end
 are skipped for the same reason.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import itertools
 
 import numpy as np
@@ -37,6 +37,8 @@ class Join:
     second: float              # best competing score of either end
     accepted: bool
     reason: str
+    # the runners-up: (score, one of the two ends, the other end it would pair with instead)
+    alts: list = field(default_factory=list)
 
 
 def _window(pt, s, end, W, K):
@@ -98,8 +100,9 @@ def telomeric_ends(pt, units, p):
     return out
 
 
-def find_joins(pt, sg, params=None):
-    """Returns (joins, chains). A chain is a list of (unit, reversed) in chromosome order."""
+def find_joins(pt, sg, params=None, ranked=None):
+    """Returns (joins, chains). A chain is a list of (unit, reversed) in chromosome order.
+    `ranked`: a dict filled with every end's three best partner ends, [(score, end)]."""
     p = params or Params()
     units = [int(s) for s in np.nonzero(pt.scaffold_npix > p.min_px)[0]]
     ends = [(s, e) for s in units for e in "ht"]
@@ -108,13 +111,15 @@ def find_joins(pt, sg, params=None):
     for x, y in itertools.combinations(ends, 2):
         if x[0] != y[0]:
             sc[(x, y)] = sc[(y, x)] = end_score(pt, sg, x, y, p.window, p.skip, g)
-    best = {x: sorted(((sc[(x, y)], y) for y in ends if y[0] != x[0]), reverse=True)[:2] for x in ends}
+    best = {x: sorted(((sc[(x, y)], y) for y in ends if y[0] != x[0]), reverse=True)[:3] for x in ends}
+    if ranked is not None:
+        ranked.update(best)
     tel = telomeric_ends(pt, units, p)
     joins, link = [], {}
     for x in ends:
         if len(best[x]) < 2:
             continue
-        (s1, y), (s2, _) = best[x]
+        (s1, y), (s2, _) = best[x][:2]
         # mutual best only, each pair once (x < y); far-below-threshold pairs not reported
         if not (best[y][0][1] == x and x < y) or s1 < 0.5 * p.score_min:
             continue
@@ -127,7 +132,8 @@ def find_joins(pt, sg, params=None):
             ok, why = False, "another end fits almost as well: order unresolved"
         else:
             ok, why = True, "mutual best ends at the contact level of adjacent sequence"
-        joins.append(Join(x[0], x[1], y[0], y[1], s1, second, ok, why))
+        alts = sorted([(s2, x, best[x][1][1]), (best[y][1][0], y, best[y][1][1])], key=lambda t: -t[0])
+        joins.append(Join(x[0], x[1], y[0], y[1], s1, second, ok, why, alts))
         if ok:
             link[x], link[y] = y, x
     # walk the paths

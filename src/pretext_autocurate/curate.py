@@ -152,6 +152,12 @@ SINGLE_THRESHOLDS = {
     "orient_strict": (1.3, 1.2, 1.15, "orientation ratio to propose an insertion with a waypoint at the gap"),
     "insert_orient": (1.4, 1.2, 1.15, "orientation ratio to apply an insertion"),
     "insert_min_px": (20, 15, 8, "smallest piece (px) whose insertion is applied, not only proposed"),
+    # Curator, 2026-11-27 (icParCrui): a piece at low coverage with contact at a gap but no copy in
+    # the sequence (the copy check finds no haplotypic copy where its line points) is sequence one
+    # haplotype carries: inserted at higher levels, not held back as a possible haplotig (the
+    # curator put 20 such pieces into the chromosomes, e.g. scaffold_307 at scaffold_1 21.57 Mb,
+    # coverage 0.76, nothing aligns). With a copy, `cov_low` still applies.
+    "insert_cov_nocopy": (0.8, 0.8, 0.25, "lowest coverage ratio at which a piece with no copy in the sequence is inserted"),
     # Inversions (inversion.py): weaker calls are proposed with waypoints. Over four curated
     # genomes only icLarUrsu scaffold_13 (gain 1.25, drop 0.29) passes 1.0 / 0.3; at 0.8 / 0.4
     # bAegFun H2_scaffold_8 (1.08 / 0.32, not curated) does too. Half bow-ties at scaffold ends
@@ -331,15 +337,236 @@ def line_txt(d, raw):
     return f"{(d.t - raw.scaffold_start[s] + 1) * raw.bp_per_pix / 1e6:.2f} Mb"
 
 
+_KEEP_BOTH = ("duplication", "collapsed")
+
+
+def _unit_end(raw, pt, cuts, reads, u, e):
+    """reads.End for end e ('h' / 't') of piece u of the segmented map pt: the scaffold end, the
+    applied cut's bp, or the pixel boundary; snapped to a gap there when the sequence is known."""
+    from .reads import piece_end
+    par, off = pt.parent_of(pt.names[u])
+    s = raw.names.index(par)
+    L, bpp = int(raw.scaffold_len_bp()[s]), raw.bp_per_pix
+    at = {c.after_px: c.bp for c in cuts if c.apply}
+    k = off if e == "h" else off + int(pt.scaffold_npix[u])       # pixel boundary within the scaffold
+    if k <= 0:
+        bp = 0
+    elif k >= raw.scaffold_npix[s]:
+        bp = L
+    else:
+        bp = int(at.get(int(raw.scaffold_start[s]) + k - 1, round(k * bpp)))
+    return piece_end(reads, par, bp, e, L, bpp)
+
+
+def _cut_reads(reads, raw, c):
+    """Evidence text: long reads across a cut point (at its gap when there is one); reads that
+    run straight across it, or split across it as assembled, speak against the cut."""
+    from .reads import snap_to_gap
+    win = int(1.5 * raw.bp_per_pix) + 1000
+    a, ok = snap_to_gap(reads.fa, c.scaffold, c.bp, "t", win) if c.at_gap else (c.bp, False)
+    b = snap_to_gap(reads.fa, c.scaffold, a, "h", 1000)[0] if ok else a
+    n = reads.across(c.scaffold, a, b)
+    s = n.text(assembled=True)
+    if "haplotypic copy" in c.reason or "haplotig" in c.reason.lower():
+        s += " (expected: the copy's own haplotype runs on through it)"
+    elif n.straight + n.unique >= 2:
+        s += " (against the cut)"
+    return s
+
+
+def _support_across(reads, raw, name, bp, at_gap, masked=False):
+    """(long reads across a cut point as assembled, the median straight across the points within
+    150 kb of that window, where counted). At a gap: reads straight across the gap or split
+    across it as assembled. Elsewhere the point is placed by pixel: the fewest reads straight
+    across any point within 1.5 px (a chimeric contig shows a dip to about none at the junction;
+    reads run straight through the sequence on either side of it). The median is the local rate
+    of such reads (icLarUrsu ONT: about 50 in diploid sequence at a depth of 66). Reads count with
+    MAPQ >= 20 and 3 kb aligned on each side; `masked`: 3 kb outside the repeat mask."""
+    from .reads import snap_to_gap
+    w = int(1.5 * raw.bp_per_pix) + 1000
+    m, x, top = reads.straight_min(name, max(0, bp - w), bp + w, masked=masked)
+    if at_gap:
+        a, ok = snap_to_gap(reads.fa, name, bp, "t", w)
+        if ok:
+            n = reads.across(name, a, snap_to_gap(reads.fa, name, a, "h", 1000)[0], masked=masked)
+            return n.straight + n.unique, top, f"across the gap at {a / 1e6:.2f} Mb"
+    return m, top, f"the fewest across any point within 1.5 px, at {x / 1e6:.2f} Mb"
+
+
+def _vetoes(k, top):
+    """Reads across as assembled that keep a cut made on contact alone from being made: a quarter
+    of the local rate (about half a haplotype's; every read across a real misjoin is a chimera, a
+    handful at most), and at least 5."""
+    return k >= max(5.0, 0.25 * top)
+
+
+def _anchor_note(reads, raw, name, bp, at_gap):
+    """With a repeat mask: how many reads across have non-repeat anchors (Red, icLarUrsu: the
+    contact-only cuts sit in 75-100% repeat, and next to none do)."""
+    if reads.mask is None:
+        return ""
+    k, top, _ = _support_across(reads, raw, name, bp, at_gap, masked=True)
+    return f"; {k} with 3 kb outside repeats on each side (median {top} nearby)"
+
+
+def _veto_cut(reads, raw, c):
+    """A cut made on contact alone is left to the curator when long reads run across it as
+    assembled (curator, 2026-11-26; icLarUrsu scaffold_1 at 71.92 and 113.28 Mb: 46 and 17 or
+    more reads straight across, none for the junction made instead: "contacts look better
+    rearranging but reads support not doing so"). The reads count by MAPQ: an alignment anchored
+    in a repeat keeps a high MAPQ from its unique part, so they do not settle it either way
+    (with a repeat mask the row says how many have non-repeat anchors). Haplotig, overlap and
+    fill cuts are not vetoed: reads of the copy's own haplotype run on through them."""
+    if reads is None or not c.apply:
+        return
+    k, top, where = _support_across(reads, raw, c.scaffold, c.bp, c.at_gap)
+    if _vetoes(k, top):
+        c.apply = False
+        c.reason += (f"; not cut, left to the curator: contact says cut, but {k} long reads (MAPQ >= 20) run across "
+                     f"it as assembled ({where}; median {top} straight across nearby; a quarter of that or more "
+                     f"holds a cut made on contact alone){_anchor_note(reads, raw, c.scaffold, c.bp, c.at_gap)}")
+
+
+def _inversion_reads(reads, raw, name, bp0, bp1, ends):
+    """(veto, text): long reads at an inversion of name bp0..bp1 whose assembled junctions `ends`
+    ('l', 'r') are inside the scaffold. Reads across an assembled junction at about half a
+    haplotype's rate or more keep the assembled orientation (flagged for the curator); split
+    reads joining the reversed junctions as well make it a possible heterozygous inversion."""
+    from .reads import piece_end
+    L = reads.fa.length(name) if reads.fa is not None else 1 << 40
+    asm, rev, rev_u, veto = [], 0, 0, False
+    for e in ends:
+        bp = bp0 if e == "l" else bp1
+        k, top, _ = _support_across(reads, raw, name, bp, False)
+        asm.append(f"{k} (median nearby {top})")
+        veto |= _vetoes(k, top)
+        # reversed: A's tail to B's tail (left), B's head to C's head (right); ends placed by pixel
+        # (icLarUrsu scaffold_13: the reversed left junction's reads end 50-100 kb from them)
+        side = "t" if e == "l" else "h"
+        e1, e2 = piece_end(reads, name, bp0, side, L, raw.bp_per_pix), piece_end(reads, name, bp1, side, L, raw.bp_per_pix)
+        rev += reads.join(e1, e2, masked=False).unique
+        rev_u += reads.join(e1, e2).unique
+    s = (f"long reads (MAPQ >= 20): {' and '.join(asm)} straight across the assembled junction"
+         f"{'s' if len(asm) > 1 else ''} (fewest within 1.5 px), {rev} split joining the "
+         f"reversed one{'s' if len(ends) > 1 else ''}")
+    if reads.mask is not None:
+        s += f" ({rev_u} of them with 3 kb outside repeats in both alignments)"
+    if veto:
+        s += ("; both orientations are in the reads: possibly a heterozygous inversion, left to the curator"
+              if rev >= 3 else "; the reads keep the assembled orientation: left to the curator")
+    return veto, s
+
+
+def _reads_at_overlaps(reads, overlaps, raw=None, vt=None):
+    """The reads at each contig-end overlap the sequence confirmed: rec['reads'] (ReadCall); a
+    duplication or collapse un-applies the cut (both copies are this genome's sequence).
+
+    Where the map and the sequence disagree on how long the copy is (rec['len_mismatch']) and the
+    reads call it haplotypic, the reads say where it ends: the trimmed scaffold shows one
+    haplotype up to there and two after (Reads.copy_end). An end that matches the sequence's is
+    applied there (icLarUrsu scaffold_14: one haplotype to 9.25 Mb, the sequence's copy 9.12 Mb,
+    the map's 6.13 Mb); rec['reads_end'] says what the reads showed."""
+    from .overlap import apply_overlap_cut
+    jobs, recs = [], []
+    for rec in overlaps:
+        al = rec["al"]
+        if al is None:
+            continue
+        ts, ks = rec["tside"], rec["kside"]
+        w = int(1.1 * al.copy_bp) + 10_000
+        A = (ts.name, *ts.region(w, reads.fa.length(ts.name)))
+        B = (ks.name, *ks.region(w, reads.fa.length(ks.name)))
+        jobs.append((A, B, "+" if ts.head != ks.head else "-"))
+        recs.append(rec)
+    for rec, call in zip(recs, reads.many(jobs)):
+        rec["reads"] = call
+        if rec["apply"] and call.kind in _KEEP_BOTH:
+            rec["apply"] = False
+            rec["why"] = f"not cut: the reads show a {call.kind}, both copies kept"
+        elif rec.get("len_mismatch") and call.kind == "haplotypic" and raw is not None:
+            _reads_copy_end(reads, rec, raw, vt, apply_overlap_cut)
+
+
+def _reads_copy_end(reads, rec, raw, vt, apply_overlap_cut, w=250_000):
+    """See _reads_at_overlaps: the copy's end from the reads, applied when it is the sequence's."""
+    ts, al, D_map = rec["tside"], rec["al"], rec["len_mismatch"]
+    where = "start" if ts.head else "end"
+    try:
+        sw, _ = reads.copy_end(ts.name, ts.edge, ts.head, max(al.copy_bp, D_map) + 1_000_000, w)
+    except Exception as e:                      # one bad region must not stop the run
+        rec["reads_end"] = f"reads at the copy's end: error {e}"
+        return
+    if sw is None:
+        rec["reads_end"] = (f"reads: no clear switch from one haplotype to two within "
+                            f"{(max(al.copy_bp, D_map) + 1_000_000) / 1e6:.1f} Mb of {ts.name} {where}")
+        return
+    fits = lambda c: sw - w - 100_000 <= c <= sw + 100_000      # the switch is the first diploid window's start
+    seq, mp = fits(al.copy_bp), fits(D_map)
+    head = f"reads: one haplotype from {ts.name} {where} to about {sw / 1e6:.2f} Mb in, two after"
+    if seq and not mp:
+        why = apply_overlap_cut(raw, vt, rec, rec["tsi"], evidence="alignment, end confirmed by reads")
+        rec["why"] = why
+        rec["reads_end"] = (head + f": the copy ends where the sequence says ({al.copy_bp / 1e6:.2f} Mb; the map's "
+                            f"{D_map / 1e6:.2f} Mb sees only the part with a counterpart in {rec['kside'].name})"
+                            + ("; cut there" if not why else ""))
+    elif mp and not seq:
+        rec["reads_end"] = (head + f": the copy ends near the map's {D_map / 1e6:.2f} Mb, not the sequence's "
+                            f"{al.copy_bp / 1e6:.2f} Mb (no exact base there: proposed)")
+    else:
+        rec["reads_end"] = head + (": both ends fit" if seq else ": neither end fits")
+
+
+def _reads_at_gaps(reads, gap_rows):
+    """The reads at each gap with a copy on both sides: g['reads']; a duplication or collapse
+    keeps the gap (no switch: both copies stay in the output) and marks g['reads_keep']."""
+    jobs, gs = [], []
+    for g in gap_rows:
+        al = g["al"]
+        if al is None or al.copy_bp < 10_000 or al.aligned_bp < 0.5 * al.copy_bp or al.divergence > 0.05:
+            continue
+        name, (g0, g1) = g["scaffold"], g["gap"]
+        A = (name, max(0, g0 - int(1.2 * al.copy_bp) - al.keep_reach_bp), g0)
+        B = (name, g1, min(reads.fa.length(name), g1 + al.copy_bp))
+        jobs.append((A, B, "+"))
+        gs.append(g)
+    for g, call in zip(gs, reads.many(jobs)):
+        g["reads"] = call
+        if call.kind in _KEEP_BOTH:
+            g["reads_keep"] = g["ok"]
+            g["ok"], g["switch"] = False, None
+
+
+def _reads_at_candidates(reads, cands, copy_calls):
+    """The reads at each candidate haplotig the sequence calls a copy (whole piece against its
+    partner around partner_bp): {piece: ReadCall}."""
+    jobs, names = [], []
+    for piece, partner, pbp in cands:
+        cc = copy_calls.get(piece)
+        if cc is None or cc.kind not in ("copy", "gap_fill") or not cc.strand:
+            continue
+        L, Lp = reads.fa.length(piece), reads.fa.length(partner)
+        A = (piece, 0, L)
+        B = (partner, max(0, pbp - int(1.2 * L)), min(Lp, pbp + int(1.2 * L)))
+        jobs.append((A, B, cc.strand))
+        names.append(piece)
+    return dict(zip(names, reads.many(jobs)))
+
+
 def curate_single(pt, hap_params=None, place_params=None, unloc_min_px=3, cov_low=0.8,
                   orient_strict=None, apply_inserts=False, do_cuts=True, do_joins=True, insert_min_px=None,
-                  insert_orient=None, level=0.5, fasta=None, threads=4, minimap2=None):
+                  insert_orient=None, level=0.5, fasta=None, threads=4, minimap2=None, reads=None):
     """Returns (decisions, savestate). The savestate holds edits, paint, tags, waypoints, and
     `st.exact_breaks`: cuts and gapless joins placed to the base by the sequence (rows for
     `breaks.write`; not part of the savestate file).
 
     `fasta`: the assembly; contig-end overlaps (overlap.py) are applied only when its sequence
     confirms them (minimap2 from `minimap2` or PATH / the conda env), otherwise proposed.
+
+    `reads`: a reads.Reads (long reads aligned to the assembly, `run --bam`): at each pair of
+    copies (contig-end overlaps, gaps with a copy on both sides, candidate haplotigs and their
+    copy) the haplotypes the reads show. A duplication or collapse the reads show keeps both
+    copies (the overlap is not cut, the gap not closed, the haplotig not tagged); a haplotypic
+    pair confirms a borderline haplotig.
 
     Waypoints mark positions inside contigs only (cuts, flagged cuts, proposed insertion
     loci). Standalone pieces that need a look (borderline haplotigs) carry the `vertPaint`
@@ -361,9 +588,12 @@ def curate_single(pt, hap_params=None, place_params=None, unloc_min_px=3, cov_lo
     orient_strict = th["orient_strict"] if orient_strict is None else orient_strict
     insert_orient = th["insert_orient"] if insert_orient is None else insert_orient
     insert_min_px = th["insert_min_px"] if insert_min_px is None else insert_min_px
+    cov_nocopy = min(cov_low, th["insert_cov_nocopy"])
     raw = pt
     sg_raw = Signal(raw)
     cuts = detect_misjoins(raw, signal=sg_raw) if do_cuts else []
+    for c in cuts:                      # contact alone: long reads across it as assembled veto it
+        _veto_cut(reads, raw, c)
     contig_haps = detect_contig_haplotigs(raw, sg_raw) if do_cuts else []
     for h in contig_haps:           # cut at the gaps on both sides of a haplotig contig
         s0 = int(raw.scaffold_start[raw.names.index(h.scaffold)])
@@ -420,10 +650,12 @@ def curate_single(pt, hap_params=None, place_params=None, unloc_min_px=3, cov_lo
                             int(round((raw.rel_coord[q] + 1) * raw.bp_per_pix)), True, nv, fv, ok,
                             "weak junction; a piece next to it fits better elsewhere or reversed" if ok else
                             "weak junction, but the pieces fit best as assembled (possible insertion site): not cut"))
+            _veto_cut(reads, raw, cuts[-1])
     # Inversions inside the pieces made so far (a segment crossing a cut is no inversion). An
     # applied one is cut at both ends (left_q / right_q: cut after; None at a scaffold end) and
     # rejoined reversed after the joins; weaker ones are proposed with waypoints.
     inversions = []                     # (Inversion, apply, left_q, right_q)
+    inv_reads, inv_vetoed = {}, set()   # id(Inversion) -> long-read text; vetoed by the reads
     if do_cuts and do_joins:
         vt = SegmentedMap(raw, sorted(c.after_px for c in cuts if c.apply))
         gap = raw.graphs.get("gap")
@@ -449,6 +681,14 @@ def curate_single(pt, hap_params=None, place_params=None, unloc_min_px=3, cov_lo
             if rq is not None:
                 rq, g = snap(rq)
                 gaps.append(g)
+            if reads is not None:
+                a_, b_ = (lq + 1 if lq is not None else v.start_px), (rq if rq is not None else v.end_px)
+                bp0 = int(round(raw.rel_coord[a_] * raw.bp_per_pix))
+                bp1 = int(round((raw.rel_coord[b_] + 1) * raw.bp_per_pix))
+                ends = [e for e, q in (("l", lq), ("r", rq)) if q is not None]
+                veto, inv_reads[id(v)] = _inversion_reads(reads, raw, raw.names[int(so[a_])], bp0, bp1, ends)
+                if veto and apply:
+                    apply, inv_vetoed = False, inv_vetoed | {id(v)}
             inversions.append((v, apply, lq, rq))
             if apply:
                 a_, b_ = (lq + 1 if lq is not None else v.start_px), (rq if rq is not None else v.end_px)
@@ -466,6 +706,8 @@ def curate_single(pt, hap_params=None, place_params=None, unloc_min_px=3, cov_lo
     if do_cuts and do_joins:
         vt = SegmentedMap(raw, sorted(c.after_px for c in cuts if c.apply))
         overlaps = resolve_overlaps(raw, vt, fasta, minimap2, threads)
+        if reads is not None:
+            _reads_at_overlaps(reads, overlaps, raw, vt)
         gp = raw.graphs.get("gap")
         for rec in overlaps:
             if rec["apply"]:
@@ -481,12 +723,14 @@ def curate_single(pt, hap_params=None, place_params=None, unloc_min_px=3, cov_lo
     gap_rows = []
     if fasta and do_cuts and raw.graphs.get("gap") is not None:
         gap_rows = gap_overlaps(raw, fasta, minimap2, threads)
+        if reads is not None:
+            _reads_at_gaps(reads, gap_rows)
         exact += [r["switch"] for r in gap_rows if r["switch"]]
     # Candidate haplotigs aligned to where their Hi-C copy line points (curator, 2026-11-20:
     # always, not only at gaps): a confirmed copy, nothing, or a gap fill whose two ends copy the
     # gap's flanks (xgTylRafi scaffold_29 into scaffold_1's 18.23 Mb gap, '-', its first 236 kb a
     # copy of the flank after it). A fill's copies of 5 px or more are cut off at the base.
-    copy_calls, fills = {}, []
+    copy_calls, fills, read_calls = {}, [], {}
     if fasta and do_cuts and do_joins:
         vtc = SegmentedMap(raw, sorted(c.after_px for c in cuts if c.apply))
         taken = {r["tside"].name for r in overlaps if r["apply"]} | {r["kside"].name for r in overlaps if r["apply"]}
@@ -502,6 +746,8 @@ def curate_single(pt, hap_params=None, place_params=None, unloc_min_px=3, cov_lo
             if ppar != par:
                 cands.append((par, ppar, max(0, int(c.partner_bp - 1 + poff * raw.bp_per_pix))))
         copy_calls = classify_candidates(fasta, cands, minimap2, threads)
+        if reads is not None:
+            read_calls = _reads_at_candidates(reads, cands, copy_calls)
         N_, G_ = float(raw.npix), float(raw.total_len)
         for name, cc in copy_calls.items():
             if cc.kind != "gap_fill":
@@ -564,7 +810,8 @@ def curate_single(pt, hap_params=None, place_params=None, unloc_min_px=3, cov_lo
     pt = SegmentedMap(raw, [c.after_px for c in cuts if c.apply])
     forced = {pt.names[int(pt.orig_scaffold[h.start_px])] for h in contig_haps}   # haplotigs
     forced |= {pt.names[int(pt.orig_scaffold[lo])] for lo, _ in small_haps}
-    joins, chains = find_joins(pt, sg_raw) if do_joins else ([], [])
+    ranked = {}                         # every end's best partner ends, [(score, (unit, end))]
+    joins, chains = find_joins(pt, sg_raw, ranked=ranked) if do_joins else ([], [])
     # Applied inversions: segment B between pieces A and C goes back reversed (A's tail to B's
     # tail, B's head to C's head). Those ends are the inversion's: a join that took one of them
     # is dropped to a flag. A, B and C stay out of placement.
@@ -639,6 +886,26 @@ def curate_single(pt, hap_params=None, place_params=None, unloc_min_px=3, cov_lo
     # scaffold_3 46.65-47.17 and part of scaffold_30 there, side by side); each must be clear on
     # its own, and they are ordered by their contact with the two sides (see `left_share`).
     idx = {n: i for i, n in enumerate(pt.names)}
+    # Haplotig calls on whole scaffolds too large to place (over place.Params.max_px, up to the
+    # haplotig limit; icLarUrsu scaffold_25, 10.6 Mb, haplotig_high against scaffold_14 at 56.3 Mb,
+    # curator 2026-11-26: a haplotig of scaffold_14's end, not a join): tagged as the smaller ones
+    # are, and out of the joins. Reads showing a duplication or collapse keep it.
+    big_haps = []
+    for name, h in haps.items():
+        u = idx[name]
+        par, off = pt.parent_of(name)
+        whole = off == 0 and pt.scaffold_npix[u] == raw.scaffold_npix[raw.names.index(par)]
+        if name in places or u in inv_units or not whole or h.call not in ("haplotig_high", "haplotig_medium") \
+                or not h.partner or h.partner not in idx:
+            continue
+        rc = read_calls.get(par)
+        if rc is not None and rc.kind in _KEEP_BOTH:
+            continue
+        own = {(u, "h"), (u, "t")}
+        for e in "ht":
+            _unlink(chains, u, e)
+        joins[:] = [j for j in joins if not ({(j.a, j.a_end), (j.b, j.b_end)} & own)]
+        big_haps.append((name, h, u, rc))
 
     possible = []        # scaffold indices flagged as borderline haplotigs (vertPaint tag only)
     moved = {}           # scaffold index -> (kind, anchor index, after_px, strand)
@@ -649,6 +916,8 @@ def curate_single(pt, hap_params=None, place_params=None, unloc_min_px=3, cov_lo
                                   (f"contact across: near {c.near:.2f}, far {c.far:.2f} of expectation; "
                                    if c.near == c.near else "") +     # NaN: haplotig-contig cut
                                   f"{'at gap' if c.at_gap else 'no gap'}; {c.reason}"))
+        if reads is not None:
+            decisions[-1].evidence += "; " + _cut_reads(reads, raw, c)
     proposals = [c.after_px for c in cuts if not c.apply]   # waypoints at flagged cuts too
     linked = {id(v): ok for v, ok in inv_rows}
     for v, apply, lq, rq in inversions:
@@ -660,8 +929,14 @@ def curate_single(pt, hap_params=None, place_params=None, unloc_min_px=3, cov_lo
               f"{v.gain:.2f}, across the assembled ones {v.drop:.2f} (1 = adjacent sequence, 0 = what sequence "
               f"{(bp1 - bp0) / 1e6:.1f} Mb apart shows, {v.expected:.2f} of adjacent here)" +
               ("; at a scaffold end: half a bow-tie, one junction" if one else "; bow-tie at both ends"))
+        if id(v) in inv_reads:
+            ev += "; " + inv_reads[id(v)]
         if apply and not done:
             ev += "; cut at its ends, but an end was already joined elsewhere: not rejoined reversed"
+        elif id(v) in inv_vetoed:
+            ev += "; waypoints at its ends"
+            proposals += [q for q in (lq, rq) if q is not None] + ([v.start_px] if v.at_start else []) + \
+                ([v.end_px] if v.at_end else [])
         elif not apply:
             ev += "; proposed (waypoints at its ends), not applied at this level"
             proposals += [q for q in (lq, rq) if q is not None] + ([v.start_px] if v.at_start else []) + \
@@ -673,6 +948,10 @@ def curate_single(pt, hap_params=None, place_params=None, unloc_min_px=3, cov_lo
         o, ts, ks, al = rec["ov"], rec["tside"], rec["kside"], rec["al"]
         wh = lambda sd: f"{sd.name} {'start' if sd.head else 'end'}"
         ev = overlap_evidence(rec, raw.bp_per_pix)
+        if rec.get("reads") is not None:
+            ev += "; " + rec["reads"].text()
+        if rec.get("reads_end"):
+            ev += "; " + rec["reads_end"]
         if rec["apply"] and rec.get("linked", False):
             ev += f"; cut at {rec['cut_bp']:,} bp, the copy tagged Haplotig, {wh(ks)} joined to the rest"
             act, conf = "overlap", "high"
@@ -691,7 +970,13 @@ def curate_single(pt, hap_params=None, place_params=None, unloc_min_px=3, cov_lo
         ev = (f"gap at {g['gap'][0] + 1:,} bp: the {al.copy_bp / 1e3:.0f} kb after it aligns in order with the sequence "
               f"before it ({al.aligned_bp / 1e3:.0f} kb aligned, {al.divergence:.2%} divergence, reaching "
               f"{al.keep_reach_bp / 1e3:.0f} kb from the gap)")
-        if g["ok"]:
+        if g.get("reads") is not None:
+            ev += "; " + g["reads"].text()
+        if g.get("reads_keep"):
+            decisions.append(Decision(g["scaffold"], 0, al.copy_bp, "gap_copy", g["scaffold"], g["gap"][0] + 1, "",
+                                      "", ev + "; not closed: the reads show both copies are real (the sequence "
+                                               "alone would have closed it)"))
+        elif g["ok"]:
             decisions.append(Decision(g["scaffold"], 0, al.copy_bp, "close_gap", g["scaffold"], g["gap"][0] + 1, "",
                                       "high", ev + f"; asm closes it where {al.match_bp:,} bases are identical "
                                       f"({g['scaffold']} to {al.keep_switch + 1:,}, then from {al.trim_switch + 2:,}); the "
@@ -710,6 +995,7 @@ def curate_single(pt, hap_params=None, place_params=None, unloc_min_px=3, cov_lo
     # "<scaffold> start|end (x Mb)" for a piece end, in original scaffold coordinates
     endname = lambda u, e: "%s %s (%.2f Mb)" % (pt.parent_of(pt.names[u])[0], "start" if e == "h" else "end", (
         pt.parent_of(pt.names[u])[1] + (0 if e == "h" else pt.scaffold_npix[u])) * pt.bp_per_pix / 1e6)
+    join_rows = {}                      # {end pair} -> its Decision
     for j in joins:
         par, off = pt.parent_of(pt.names[j.b])
         decisions.append(Decision(pt.parent_of(pt.names[j.a])[0], int(pt.scaffold_npix[j.a]), 0,
@@ -717,7 +1003,14 @@ def curate_single(pt, hap_params=None, place_params=None, unloc_min_px=3, cov_lo
                                   int(round((off + (0 if j.b_end == "h" else pt.scaffold_npix[j.b])) * pt.bp_per_pix)), "",
                                   "high" if j.accepted else "low",
                                   f"{endname(j.a, j.a_end)} with {endname(j.b, j.b_end)}: end contact {j.score:.2f} "
-                                  f"of adjacent level, next best {j.second:.2f}; {j.reason}"))
+                                  f"of adjacent level, next best {j.second:.2f}" +
+                                  ("" if j.accepted else " (" + "; ".join(
+                                      f"{endname(*x)} with {endname(*y)} {sc_:.2f}" for sc_, x, y in j.alts) + ")") +
+                                  f"; {j.reason}"))
+        join_rows[frozenset({(j.a, j.a_end), (j.b, j.b_end)})] = decisions[-1]
+        if reads is not None:
+            e1, e2 = _unit_end(raw, pt, cuts, reads, j.a, j.a_end), _unit_end(raw, pt, cuts, reads, j.b, j.b_end)
+            decisions[-1].evidence += "; " + reads.join(e1, e2).text()
         if not j.accepted:                      # waypoints at both ends of a flagged join
             for u, e in ((j.a, j.a_end), (j.b, j.b_end)):
                 proposals.append(int(pt.scaffold_start[u] + (0 if e == "h" else pt.scaffold_npix[u] - 1)))
@@ -776,6 +1069,20 @@ def curate_single(pt, hap_params=None, place_params=None, unloc_min_px=3, cov_lo
         decisions.append(Decision(pt.names[Cp], int(pt.scaffold_npix[Cp]), 0, "attach_haplotig", pt.names[K], 0, "",
                                   "high", f"haplotypic copy of the end of {rec['kside'].name}, cut off by the sequence "
                                           f"(see the overlap row)"))
+    for name, h, u, rc in big_haps:
+        moved[u] = ("Haplotig", idx[h.partner], -1, "+")
+        ev = (f"coverage {h.cov:.2f}; line/own {h.line_over_own:.2f} at {h.partner}:{h.partner_bp}, partner coverage "
+              f"{h.partner_cov:.2f} ({h.reason})")
+        cc = copy_calls.get(name)
+        if cc is not None:
+            ev += (f"; sequence: {cc.aligned:.0%} of it aligns in order to {cc.partner} there at {cc.divergence:.1%} "
+                   f"divergence" if cc.strand else f"; sequence: nothing aligns to {cc.partner} there")
+        if rc is not None:
+            ev += "; " + rc.text()
+        decisions.append(Decision(name, int(pt.scaffold_npix[u]), int(pt.scaffold_len_bp()[u]), "attach_haplotig",
+                                  h.partner, int(h.partner_bp), "", h.call.split("_")[1],
+                                  ev + f"; too large to place ({int(pt.scaffold_npix[u])} px): tagged Haplotig on contact "
+                                       f"and coverage, kept out of the joins"))
     for name, pl in places.items():
         h = haps.get(name)
         is_hap = (h is not None and h.call in ("haplotig_high", "haplotig_medium")) or name in forced
@@ -787,9 +1094,20 @@ def curate_single(pt, hap_params=None, place_params=None, unloc_min_px=3, cov_lo
             ev += (f"; sequence: {cc.aligned:.0%} of it aligns in order to {cc.partner} there at {cc.divergence:.1%} "
                    f"divergence" if cc.strand else f"; sequence: nothing aligns to {cc.partner} there")
         conf = "high" if name in forced else h.call.split("_")[1] if is_hap else ""
+        rc = read_calls.get(pt.parent_of(name)[0]) if pt.parent_of(name)[1] == 0 else None
         if h is not None and h.call == "haplotig_low" and not is_hap and cc is not None and cc.kind == "copy":
-            is_hap, conf = True, "medium"          # a borderline call the sequence confirms
-            ev += ": a haplotypic copy (borderline on contact and coverage, confirmed by the sequence)"
+            if rc is not None and rc.kind in ("duplication", "collapsed"):
+                pass                                # the reads say otherwise: stays a possible haplotig
+            else:
+                is_hap, conf = True, "medium"      # a borderline call the sequence confirms
+                ev += ": a haplotypic copy (borderline on contact and coverage, confirmed by the sequence)"
+        if rc is not None:
+            ev += "; " + rc.text()
+            if is_hap and name not in forced and rc.kind in ("duplication", "collapsed"):
+                # both copies are real sequence of this genome: not a haplotig (highlighted for a look)
+                is_hap, conf = False, ""
+                ev += "; NOT tagged Haplotig: the reads show the copies are not two alleles, highlighted with vertPaint"
+                possible.append(idx[name])
         if name in forced:
             ev += "; contig inside a scaffold, cut out at its gaps"
         if h is not None and h.call == "haplotig_low" and not is_hap:
@@ -797,6 +1115,13 @@ def curate_single(pt, hap_params=None, place_params=None, unloc_min_px=3, cov_lo
             possible.append(idx[name])
         row = dict(scaffold=name, length_px=pl.length_px, length_bp=pl.length_bp,
                    target=pl.anchor, target_bp=pl.anchor_bp, strand="")
+        # coverage floor for inserting: lower for a piece the sequence shows no copy of
+        nocopy = cc is not None and cc.kind == "none" and not (rc is not None and rc.kind in ("duplication", "collapsed"))
+        low_ok = pl.cov < cov_low and nocopy and pl.cov >= cov_nocopy
+        cov_fine = not pl.cov < cov_low or low_ok
+        if low_ok and pl.call == "localised" and not is_hap:
+            ev += (f"; low coverage ({pl.cov:.2f}) but no haplotypic copy in the sequence: sequence one "
+                   f"haplotype carries (level allows down to {cov_nocopy:.2f})")
         if pl.call == "unplaced":
             if is_hap:
                 decisions.append(Decision(**row, action="tag_haplotig", confidence=conf,
@@ -809,7 +1134,7 @@ def curate_single(pt, hap_params=None, place_params=None, unloc_min_px=3, cov_lo
         if is_hap:
             moved[idx[name]] = ("Haplotig", A, -1, "+")
             decisions.append(Decision(**row, action="attach_haplotig", confidence=conf, evidence=ev))
-        elif (pl.call == "localised" and pl.orient >= orient_strict and not pl.cov < cov_low):
+        elif pl.call == "localised" and pl.orient >= orient_strict and cov_fine:
             row["strand"] = pl.strand
             ev += f"; orientation ratio {pl.orient:.2f}"
             at_end = pl.after_px in (int(pt.scaffold_start[A]) - 1,
@@ -826,7 +1151,7 @@ def curate_single(pt, hap_params=None, place_params=None, unloc_min_px=3, cov_lo
                 proposals.append(pl.after_px)
                 decisions.append(Decision(**row, action="attach_unloc", confidence="medium",
                                           evidence=ev + "; proposed insertion at target (waypoint), not applied"))
-        elif pl.call == "localised" and not pl.cov < cov_low:
+        elif pl.call == "localised" and cov_fine:
             # placed at a gap, but the orientation is short of orient_strict: say where and which
             # way, and mark the gap (xgTylRafi scaffold_119 at scaffold_13 11.04 Mb, '+' at 1.26)
             moved[idx[name]] = ("Unloc", A, -1, "+")
@@ -942,13 +1267,38 @@ def curate_single(pt, hap_params=None, place_params=None, unloc_min_px=3, cov_lo
             decisions.append(Decision(pt.parent_of(pt.names[L])[0], int(npx[L]), 0, "join",
                                       pt.parent_of(pt.names[R])[0], int(round(pt.parent_of(pt.names[R])[1] * pt.bp_per_pix)),
                                       "", "medium",
-                                      f"{endname(L, t)} with {endname(R, h)}: sides of the displaced stretch moved "
+                                      f"{endname(L, 't')} with {endname(R, 'h')}: sides of the displaced stretch moved "
                                       f"away from between them, kept together as assembled (no clearer join for either end)"))
+    # A piece cut out on both sides that no join, move or tag took (icLarUrsu scaffold_8 8.52-17.91
+    # Mb, curator 2026-11-26: "it does not belong where it is; where it goes is ambiguous"): it goes
+    # after the chromosomes, unplaced, its best ends named; its flanks stay together as assembled
+    # when they are each other's best ends (and no join took either).
+    excised = set()
+    for s in range(len(pt.names)):
+        par, off = pt.parent_of(pt.names[s])
+        a, n = int(start[s]), int(npx[s])
+        if n == 0 or s in moved or s in inv_units or pt.names[s] in places or any(len(ch) > 1 and any(u == s for u, _ in ch) for ch in chains) \
+                or off == 0 or a + n >= pt.npix or raw.orig_scaffold[a - 1] != raw.orig_scaffold[a + n]:
+            continue
+        excised.add(s)
+        L, R = int(pt.orig_scaffold[a - 1]), int(pt.orig_scaffold[a + n])
+        best = lambda e: ", ".join(f"{endname(*y)} {sc_:.2f}" for sc_, y in ranked.get((s, e), []))
+        ev = (f"piece {par} {off * pt.bp_per_pix / 1e6:.2f}-{(off + n) * pt.bp_per_pix / 1e6:.2f} Mb, cut out on both "
+              f"sides and taken by no join: unplaced, after the chromosomes. Best ends for its start: {best('h')}; "
+              f"for its end: {best('t')} (end contact over the adjacent level)")
+        row = join_rows.get(frozenset({(L, "t"), (R, "h")}))
+        if row is not None and L not in moved and R not in moved and _link(chains, L, R):
+            row.action, row.confidence = "join", "medium"
+            row.evidence += (f"; made: the flanks of {par} {off * pt.bp_per_pix / 1e6:.2f}-"
+                             f"{(off + n) * pt.bp_per_pix / 1e6:.2f} Mb (unplaced), kept together as assembled")
+            ev += f"; its flanks rejoined ({endname(L, 't')} with {endname(R, 'h')})"
+        decisions.append(Decision(par, n, int(round(n * pt.bp_per_pix)), "flag_unplaced", par,
+                                  int(round(off * pt.bp_per_pix)), "", "low", ev))
     in_chain = {s for ch in chains for s, _ in ch}
     # output scaffolds: joined chains plus every other piece alone, in original map order
     groups = [ch for ch in chains] + [[(int(s), False)] for s in np.argsort(start)
                                       if npx[s] > 0 and int(s) not in in_chain]
-    groups.sort(key=lambda ch: min(start[s] for s, _ in ch))
+    groups.sort(key=lambda ch: (ch[0][0] in excised and len(ch) == 1, min(start[s] for s, _ in ch)))
     for u, ch in enumerate(groups, 1):
         s0 = ch[0][0]
         if len(ch) == 1 and s0 in moved:                # emitted with its anchor instead

@@ -294,3 +294,30 @@ def check_same_layout(maps):
                 raise ValueError(f"{m.path}: {what} differs from {ref.path}")
         if not np.array_equal(ref.orig_scaffold, m.orig_scaffold):
             raise ValueError(f"{m.path}: scaffold boundaries differ from {ref.path}")
+
+
+def rename_graphs(path, out, rename):
+    """Write a copy of the map at `out` with its graph tracks renamed ({name in the file: new
+    name}); everything else byte for byte. Each track is its own record after the textures:
+    b"psgh", u32 size, raw-deflated name[64] + one i32 per pixel. Returns the names renamed."""
+    pt = Pretext(path, load_graphs=False)
+    off, n = pt.atlas[-1]
+    start = off + n                               # the first graph record
+    done = []
+    with open(path, "rb") as f, open(out, "wb") as o:
+        o.write(f.read(start))
+        while True:
+            tag = f.read(4)
+            if tag != b"psgh":
+                o.write(tag + f.read())           # anything after the graphs, unchanged
+                break
+            (k,) = struct.unpack("<I", f.read(4))
+            blob = f.read(k)
+            d = inflate(blob, 64 + 4 * pt.npix)
+            name = d[:64].split(b"\0")[0].decode()
+            if name in rename:
+                new = rename[name].encode()[:63]
+                blob = deflate(new + b"\0" * (64 - len(new)) + d[64:])
+                done.append(name)
+            o.write(b"psgh" + struct.pack("<I", len(blob)) + blob)
+    return done

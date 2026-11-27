@@ -133,5 +133,56 @@ class TestGapTrack(unittest.TestCase):
             self.assertIsNone(tracks.gap_track(pt, other))
 
 
+@unittest.skipUnless(os.path.exists(M0), "missing fixture")
+class TestRenameGraphs(unittest.TestCase):
+    def test_rename_keeps_everything_else(self):
+        from pretext_autocurate.pretextio import rename_graphs
+        a = Pretext(M0)
+        old = sorted(a.graph_names.values())
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "r.pretext")
+            done = rename_graphs(M0, out, {old[0]: "map_" + old[0]})
+            self.assertEqual(done, [old[0]])
+            b = Pretext(out)
+            self.assertIn("map_" + old[0], b.graph_names.values())
+            self.assertNotIn(old[0], b.graph_names.values())
+            self.assertEqual(a.atlas, b.atlas)
+            self.assertEqual(len(a.graphs), len(b.graphs))
+            for x, y in zip(a.graphs.values(), b.graphs.values()):
+                self.assertTrue(np.array_equal(x, y))
+
+
+class TestKeepMapTracks(unittest.TestCase):
+    def test_parse(self):
+        import types
+        from pretext_autocurate.cli import _keep_map_tracks
+        a = types.SimpleNamespace(keep_map_tracks="telomere, coverage")
+        self.assertEqual(_keep_map_tracks(a), {"telomere", "coverage"})
+        self.assertTrue(a.telomere_from_map and a.bam_sliced)
+        self.assertFalse(getattr(a, "no_red", False))
+        a = types.SimpleNamespace(keep_map_tracks="all")
+        self.assertEqual(_keep_map_tracks(a), {"gap", "telomere", "repeat", "coverage"})
+        self.assertTrue(a.no_red)
+        with self.assertRaises(SystemExit):
+            _keep_map_tracks(types.SimpleNamespace(keep_map_tracks="gaps"))
+
+    def test_work_stamp(self):
+        import types
+        from pretext_autocurate.cli import _work_stamp
+        with tempfile.TemporaryDirectory() as d:
+            fa1, fa2 = os.path.join(d, "a.fa"), os.path.join(d, "b.fa")
+            for f in (fa1, fa2):
+                with open(f, "w") as o:
+                    o.write(">s\nACGT\n")
+            work = os.path.join(d, "work")
+            _work_stamp(types.SimpleNamespace(fasta=fa1, work_dir=work, out_dir=d))
+            for f in ("red.repeats.bed", "gaps.bed", "telo_scan.X.5p_telomere.bg"):
+                open(os.path.join(work, f), "w").close()
+            _work_stamp(types.SimpleNamespace(fasta=fa1, work_dir=work, out_dir=d))     # same FASTA: kept
+            self.assertTrue(os.path.exists(os.path.join(work, "red.repeats.bed")))
+            _work_stamp(types.SimpleNamespace(fasta=fa2, work_dir=work, out_dir=d))     # another: dropped
+            self.assertEqual(sorted(os.listdir(work)), ["fasta.id"])
+
+
 if __name__ == "__main__":
     unittest.main()

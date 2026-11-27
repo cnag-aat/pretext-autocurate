@@ -169,7 +169,7 @@ def _write_run_info(a, path, mode, extra=""):
         f.write(f"command\t{' '.join(sys.argv)}\n")
         f.write(f"mode\t{mode}\n")
         for k, v in sorted(vars(a).items()):
-            if k != "fn":                       # the subcommand's function, not an option
+            if k != "fn" and not k.startswith("_"):     # the subcommand's function, internal state
                 f.write(f"option\t{k}\t{v}\n")
         f.write(extra)
 
@@ -188,6 +188,60 @@ def _detect_mode(pt, hap_regex):
             by[m.group(1)] += int(l)
     big = [h for h, l in by.items() if l >= 0.2 * sum(lens)]
     return ("allhaps" if len(big) >= 2 else "single"), sorted(by)
+
+
+def _keep_map_tracks(a):
+    """--keep-map-tracks: the tracks not to compute, the map's own serving instead (and the older
+    switches that mean the same: --telomere-from-map, --no-red, --bam-sliced)."""
+    want = {"gap", "telomere", "repeat", "coverage"}
+    got = set()
+    for x in (getattr(a, "keep_map_tracks", None) or "").split(","):
+        x = x.strip().lower()
+        if not x:
+            continue
+        if x == "all":
+            got |= want
+        elif x in want:
+            got.add(x)
+        else:
+            sys.exit(f"error: --keep-map-tracks: unknown track {x!r} (gap, telomere, repeat, coverage or all)")
+    if "telomere" in got:
+        a.telomere_from_map = True
+    if "repeat" in got:
+        a.no_red = True
+    if "coverage" in got:
+        a.bam_sliced = True
+    a.keep_tracks = got
+    return got
+
+
+_FASTA_CACHES = ("gaps.bed", "red.repeats.bed")
+
+
+def _work_stamp(a):
+    """The work directory remembers the FASTA its tracks were computed from (path, size,
+    modification time in `fasta.id`). Red's repeats, telo_scan's telomeres and the gaps are
+    reused from it on a rerun (Red: 21 min for icLarUrsu); a different FASTA there discards
+    them, with a warning, so they are computed again."""
+    import glob
+    if not a.fasta:
+        return
+    work = a.work_dir or os.path.join(a.out_dir, "work")
+    os.makedirs(work, exist_ok=True)
+    st = os.stat(a.fasta)
+    me = f"{os.path.abspath(a.fasta)}\t{st.st_size}\t{int(st.st_mtime)}\n"
+    path = os.path.join(work, "fasta.id")
+    old = open(path).read() if os.path.exists(path) else None
+    if old is not None and old != me:
+        gone = [os.path.join(work, f) for f in _FASTA_CACHES] + glob.glob(os.path.join(work, "telo_scan.*"))
+        gone = [g for g in gone if os.path.lexists(g)]
+        for g in gone:
+            os.remove(g)
+        print(f"warning: {work} held tracks of another FASTA ({old.split(chr(9))[0]}); computing them again"
+              + (f" ({len(gone)} cached files removed)" if gone else ""), file=sys.stderr)
+    if old != me:
+        with open(path, "w") as f:
+            f.write(me)
 
 
 def _load_tracks(a, pt):
@@ -223,11 +277,18 @@ def _load_tracks(a, pt):
                 print(f"telomeres: running telo_scan.py for {motif} (cached in {work})", file=sys.stderr)
                 files.update(tracks.run_telo_scan(a.fasta, work, motif, a.telo_scan, a.threads))
                 a.telomere_source = f"telo_scan {motif}"
-        if a.red and not a.repeats:
-            if not a.fasta:
-                sys.exit("error: --red needs --fasta (or give --repeats BED)")
+        # Red runs whenever there is sequence (cached; icLarUrsu 1.8 Gb: 21 min under Rosetta),
+        # unless a repeat BED is given or --no-red
+        if a.red and not a.fasta and not a.repeats:
+            sys.exit("error: --red needs --fasta (or give --repeats BED)")
+        if a.fasta and not a.repeats and not getattr(a, "no_red", False):
             print(f"repeats: running Red on each haplotype (cached in {work})", file=sys.stderr)
-            files["repeat"] = tracks.run_red(a.fasta, work, a.hap_regex)
+            try:
+                files["repeat"] = tracks.run_red(a.fasta, work, a.hap_regex)
+            except RuntimeError as e:
+                if a.red:
+                    raise
+                print(f"warning: no repeat track: {e} (or give --repeats BED, or --no-red)", file=sys.stderr)
     except (RuntimeError, OSError) as e:
         sys.exit(f"error: {e}")
     except Exception as e:                                  # an external tool failed: say which
@@ -239,7 +300,7 @@ def _load_tracks(a, pt):
     for k, path in files.items():
         if path and k not in got:
             print(f"warning: no sequence name in {path} matches the map; track {k} not used", file=sys.stderr)
-    if any(src != "map" for src in got.values()) and not a.add_tracks:
+    if any(src != "map" for src in got.values()) and getattr(a, "no_add_tracks", False):
         # Tracks from files are used by the rules but not visible in PretextView: say how to add them.
         names ={"telomere_5p": "5p_telomere", "telomere_3p": "3p_telomere", "repeat": "repeat_density"}
         print("to see these tracks in PretextView, add them to a copy of the map with PretextGraph, e.g.\n  PretextGraph -i "
@@ -249,23 +310,36 @@ def _load_tracks(a, pt):
 
 
 def _with_tracks(a, hits):
-    """--add-tracks: a copy of every map with the evidence tracks, for PretextView. Returns the
+    """A copy of every map with the tracks computed here, for PretextView (by default whenever
+    one was computed; --add-tracks also for BUSCO alone, --no-add-tracks never). Returns the
     paths written; the caller saves a savestate for each of them too (the savestate hash covers
     the file name, so the original map's savestate does not load on the copy).
+
+    Names are the ones PretextView toggles in extension mode (X): 5p_telomere (5), 3p_telomere
+    (3), gap (G), coverage (C), repeat_density (R) (PretextView.cpp, EXT_NAME_*; CLAWS names them
+    so). The map's own tracks stay, so the two can be compared and either switched off
+    (icLarUrsu's own: GAPs, ONTcov, TELOMERES); one with exactly such a name is renamed
+    map_<name> in the copy (curator, 2026-11-26).
 
     `hits` are BUSCO gene copies (None: no BUSCO tracks). A failure on one map is a warning."""
     import os
     import re
     from . import tracks
-    if not a.add_tracks:
+    if getattr(a, "no_add_tracks", False):
         return []
-    # Graph names as telo_scan/PretextGraph users know them; tracks.from_map reads them back.
     names = {"telomere_5p": "5p_telomere", "telomere_3p": "3p_telomere", "repeat": "repeat_density"}
-    files = {names[k]: v for k, v in getattr(a, "track_files", {}).items() if k in names}
+    files = {names[k]: v for k, v in getattr(a, "track_files", {}).items() if k in names
+             and v not in (a.telomere_5p, a.telomere_3p, a.repeats)}      # computed here, not given
+    if getattr(a, "gap_track_file", None):
+        files["gap"] = a.gap_track_file
+    computed = bool(files) or bool(getattr(a, "cov_track_files", {}))
+    if not computed and not a.add_tracks:
+        return []
     if hits:
         hap_of = lambda n: (re.match(a.hap_regex, n).group(1) if re.match(a.hap_regex, n) else "")
         files.update(tracks.busco_tracks(hits, hap_of, os.path.join(a.out_dir, "tracks")))
     files.update(getattr(a, "sex_track_files", {}))          # sex_chromosome, par (sexchrom.write_tracks)
+    files.update(getattr(a, "cov_track_files", {}))          # coverage from --bam (the map had none)
     if not files:
         print("warning: --add-tracks: no tracks to add (give --repeats/--red, --telomere-*, or BUSCO)", file=sys.stderr)
         return []
@@ -274,14 +348,32 @@ def _with_tracks(a, hits):
         base = os.path.basename(m)
         out = os.path.join(a.out_dir, (base[:-len(".pretext")] if base.endswith(".pretext") else base) + ".tracks.pretext")
         try:
-            tracks.add_tracks(m, files, out)
+            from .pretextio import rename_graphs
+            have = set(Pretext(m, load_graphs=True).graph_names.values())     # names as in the file
+            clash = sorted(k for k in files if k in have)
+            src = m
+            if clash:
+                # the map's own track of that name becomes map_<name>: the computed one has the name
+                # PretextView keys, and the two can still be compared
+                src = out + ".renamed.tmp"
+                rename_graphs(m, src, {k: "map_" + k for k in clash})
+                print(f"tracks: the map's own {', '.join(clash)} renamed {', '.join('map_' + k for k in clash)} "
+                      f"in the copy (the computed ones take the names PretextView keys)", file=sys.stderr)
+            mine = files
+            try:
+                # PretextGraph stores a track named 'gap' as its gap type (1 where there is one), drawn
+                # as gap marks: no value scale to worry about
+                tracks.add_tracks(src, mine, out)
+            finally:
+                if src != m and os.path.exists(src):
+                    os.remove(src)
         except (RuntimeError, OSError) as e:
             print(f"warning: --add-tracks failed for {m}: {e}", file=sys.stderr)
             continue
         except Exception as e:
             print(f"warning: --add-tracks failed for {m}: {e} (see {out}.pretextgraph.log)", file=sys.stderr)
             continue
-        print(f"map with tracks ({', '.join(files)}): {out}", file=sys.stderr)
+        print(f"map with tracks ({', '.join(mine)}): {out}", file=sys.stderr)
         made.append(out)
     return made
 
@@ -365,6 +457,88 @@ def _tag_non_target(a, pt, st, prefix, rows=None):
                              evidence=f"non-target: {classes[n]} ({sources[n]})"))
 
 
+def _bam_coverage(a, pt):
+    """--bam: fail early on pysam / the index; the coverage track from the reads (cached per map
+    and BAM in the work directory, kept for --add-tracks), in place of the map's. With
+    --bam-sliced (a BAM cut to some regions, for testing) the map's track is kept when it has one."""
+    import numpy as np
+    from . import reads
+    try:
+        reads.open_bam(a.bam).close()
+    except RuntimeError as e:
+        sys.exit(f"error: {e}")
+    if getattr(a, "bam_sliced", False) and "coverage" in pt.graphs:
+        print("track coverage: from the map (--bam-sliced: the reads serve the copies and junctions only)",
+              file=sys.stderr)
+        return
+    if getattr(a, "bam_sliced", False):
+        print("warning: --bam-sliced but the map has no coverage track: coverage from the slice (zero outside it)",
+              file=sys.stderr)
+    work = a.work_dir or os.path.join(a.out_dir, "work")
+    os.makedirs(work, exist_ok=True)
+    stem = os.path.join(work, f"coverage.{os.path.basename(a.bam)}.{pt.hash.hex()}")
+    if os.path.exists(stem + ".npy") and os.path.getmtime(stem + ".npy") >= os.path.getmtime(a.bam):
+        cov = np.load(stem + ".npy")
+    else:
+        print(f"track coverage: reading every alignment in {a.bam} (once; cached in {work})", file=sys.stderr)
+        try:
+            cov, n = reads.coverage_track(a.bam, pt, threads=a.threads)
+        except RuntimeError as e:
+            sys.exit(f"error: {e}")
+        if n == 0:
+            print(f"warning: no read of {a.bam} aligns to a scaffold of the map: no coverage track", file=sys.stderr)
+            return
+        np.save(stem + ".npy", cov)
+    # always from the array (cheap): a cache written before the bedgraph held integers had
+    # decimals, which PretextGraph misreads
+    reads.write_coverage_bedgraph(pt, cov, stem + ".bedgraph.tmp")
+    os.replace(stem + ".bedgraph.tmp", stem + ".bedgraph")
+    pt.graphs["coverage"] = cov
+    if os.path.exists(stem + ".bedgraph"):
+        a.cov_track_files = {"coverage": stem + ".bedgraph"}
+    print(f"track coverage: from {a.bam}", file=sys.stderr)
+
+
+def _bam_reads(a):
+    """--bam: the reads.Reads for the copy calls, or None (and why) when it cannot be used."""
+    if not a.bam:
+        return None
+    if getattr(a, "_reads", None) is not None:
+        return a._reads
+    if not a.fasta:
+        print("warning: --bam without --fasta: long-read support of joins only (haplotypes at copies need the "
+              "sequence)", file=sys.stderr)
+    from . import reads
+    try:
+        # repeats (--repeats, or Red's with --red): a read supports a junction only with 3 kb of
+        # non-repeat sequence aligned on each side
+        rep = (getattr(a, "track_files", None) or {}).get("repeat") or a.repeats
+        r = reads.Reads(a.bam, a.fasta, a.read_type, minimap2=a.minimap2, threads=a.threads, read_depth=a.read_depth,
+                        repeats=rep)
+    except RuntimeError as e:
+        sys.exit(f"error: {e}")
+    if rep:
+        print(f"reads: junction support needs non-repeat anchors ({rep})", file=sys.stderr)
+    else:
+        print("reads: no repeat mask (--repeats / --red): a read with MAPQ >= 20 and 3 kb aligned on each side of a "
+              "junction counts as unique, also when part of it lies in a repeat", file=sys.stderr)
+    a.read_type = f"{r.read_type} ({r.type_why})"           # recorded in run.txt
+    print(f"reads: {a.bam} as {r.read_type} ({r.type_why})", file=sys.stderr)
+    a._reads = r
+    return r
+
+
+def _junctions(a, pt, st, prefix):
+    """--bam: PREFIX.junctions.tsv, the long reads at every junction of the output layout."""
+    r = _bam_reads(a)
+    if r is None:
+        return
+    from .reads import write_junctions
+    n, none = write_junctions(r, pt, st, prefix + ".junctions.tsv")
+    print(f"long reads at {n} junction(s) of the layout, {none} with no unique read: {prefix}.junctions.tsv",
+          file=sys.stderr)
+
+
 def cmd_run(a):
     """`run`: the pre-curation pass. Analyses the first (MQ0) map in single or allhaps mode;
     writes per output directory (one per level with --sweep) decisions.tsv, review.tsv, an AGP,
@@ -387,8 +561,12 @@ def cmd_run(a):
     except ValueError as e:
         sys.exit(f"error: {e}")
     pt = maps[0]
-    if "gap" not in pt.graphs and a.fasta:
-        # The N runs of the assembly, placed on the map's pixels the way PretextGraph does.
+    _keep_map_tracks(a)
+    _work_stamp(a)
+    if a.fasta and "gap" not in a.keep_tracks:
+        # The N runs of the assembly, placed on the map's pixels the way PretextGraph does. Always
+        # from the sequence when there is one (curator, 2026-11-26: gaps, telomeres and repeats come
+        # from the FASTA, coverage from the BAM); the map's own track only if the FASTA does not match.
         from . import tracks
         try:
             g = tracks.gap_track(pt, tracks.gaps_bed(a.fasta, a.work_dir or os.path.join(a.out_dir, "work")))
@@ -396,10 +574,13 @@ def cmd_run(a):
             sys.exit(f"error: {e}")
         if g is None:
             print(f"warning: {a.fasta} does not match {a.map[0]} (sequence names, order or lengths); "
-                  "no gap track made from it", file=sys.stderr)
+                  "no gap track made from it" + ("; using the map's" if "gap" in pt.graphs else ""), file=sys.stderr)
         else:
             pt.graphs["gap"] = g
+            a.gap_track_file = tracks.gaps_bed(a.fasta, a.work_dir or os.path.join(a.out_dir, "work"))
             print(f"track gap: from the runs of N in {a.fasta} ({int(g.sum())} pixels)", file=sys.stderr)
+    if a.bam:
+        _bam_coverage(a, pt)
     for g in ("gap", "coverage"):
         if g not in pt.graphs:
             print(f"warning: {a.map[0]} has no '{g}' track; calls that need it are weaker or skipped "
@@ -414,6 +595,9 @@ def cmd_run(a):
     a.mode = mode
     _load_tracks(a, pt)
     a.non_target = ({}, {})
+    if a.bam and (a.mode == "allhaps" or a.engine == "adjacency"):
+        print("warning: --bam: haplotypes at copies are counted in the single-mode rules pass only for now; "
+              "here the reads give the coverage track and the junctions table", file=sys.stderr)
     if a.mode == "allhaps" or a.engine == "adjacency":
         from .allhaps import curate_allhaps, write_rows
         two = a.mode == "allhaps"
@@ -549,6 +733,7 @@ def cmd_run(a):
                 print(f"{len(exact)} breakpoint(s) placed to the base in {prefix}.breaks.tsv (asm --breaks uses them)",
                       file=sys.stderr)
             write_agp(pt, st, prefix + ".agp", unplaced=_unplaced(pt, st, getattr(a, "non_target", ({}, {}))[0], two))
+            _junctions(a, pt, st, prefix)
             _maybe_asm(a, prefix + ".agp", out_dir, pt.names, breaks=exact)
             # One savestate per map, each with that map's hash (it covers the file name).
             for path in [m.path for m in maps] + tracked:
@@ -570,7 +755,8 @@ def cmd_run(a):
             print(f"sweep summary: {os.path.join(a.out_dir, a.prefix + '.sweep.tsv')}", file=sys.stderr)
         return
     _non_target(a, pt)
-    decisions, st = curate_single(pt, apply_inserts=a.apply_inserts, level=a.level, fasta=a.fasta, threads=a.threads)
+    decisions, st = curate_single(pt, apply_inserts=a.apply_inserts, level=a.level, fasta=a.fasta, threads=a.threads,
+                                  reads=_bam_reads(a))
     os.makedirs(a.out_dir, exist_ok=True)
     prefix = os.path.join(a.out_dir, a.prefix)
     _tag_non_target(a, pt, st, prefix)
@@ -582,6 +768,7 @@ def cmd_run(a):
         print(f"{len(exact)} breakpoint(s) placed to the base in {prefix}.breaks.tsv (asm --breaks uses them)",
               file=sys.stderr)
     write_agp(pt, st, prefix + ".agp", unplaced=_unplaced(pt, st, getattr(a, "non_target", ({}, {}))[0], False))
+    _junctions(a, pt, st, prefix)
     _maybe_asm(a, prefix + ".agp", a.out_dir, pt.names, breaks=exact)
     tracked = _with_tracks(a, None)
     for path in [m.path for m in maps] + tracked:
@@ -754,7 +941,18 @@ def main(argv=None):
     p.add_argument("--telomere-5p", help="existing telo_scan.py 5p_telomere bedgraph (with --telomere-3p)")
     p.add_argument("--telomere-3p", help="existing telo_scan.py 3p_telomere bedgraph (with --telomere-5p)")
     p.add_argument("--repeats", help="repeat intervals (BED: name, start, end), e.g. from Red")
-    p.add_argument("--red", action="store_true", help="run Red on --fasta (each haplotype) for a repeat track")
+    p.add_argument("--red", action="store_true",
+                   help="require Red (it runs by default with --fasta; this makes a missing Red an error)")
+    p.add_argument("--keep-map-tracks", metavar="LIST",
+                   help="comma-separated gap,telomere,repeat,coverage or all: do not compute these, use the map's "
+                        "own (e.g. a MAP.tracks.pretext from an earlier run). Otherwise with --fasta the gaps, "
+                        "telomeres and repeats are computed (cached in the work directory, tied to the FASTA) and "
+                        "with --bam the coverage")
+    p.add_argument("--no-red", action="store_true",
+                   help="no repeat track from Red (it runs by default with --fasta, cached in the work directory)")
+    p.add_argument("--no-add-tracks", action="store_true",
+                   help="do not write the copy of each map with the tracks computed here (written by default "
+                        "whenever a track was computed: gaps, telomeres, repeats, coverage)")
     p.add_argument("--add-tracks", action="store_true",
                    help="also write a copy of each map with the evidence tracks (repeats, telomeres by strand, "
                         "BUSCO duplicate pairs and genes missing from one haplotype) for PretextView, with its own "
@@ -766,6 +964,21 @@ def main(argv=None):
                                        "(minimap2 -D, secondary alignments kept), used in place of running it from --fasta")
     p.add_argument("--no-small-align", action="store_true",
                    help="allhaps with --fasta: do not align the small scaffolds against the whole assembly")
+    p.add_argument("--bam", help="long reads (HiFi or ONT) aligned to --fasta with no MAPQ filter, indexed (whole or "
+                                 "sliced to regions): the coverage track (in place of the map's), and in single mode the "
+                                 "number of haplotypes at each pair of copies (overlaps, gaps with a copy on both sides, "
+                                 "candidate haplotigs): a duplication or collapsed repeat keeps both copies; and "
+                                 "OUT.junctions.tsv, the split reads (unique alignments) that join each junction of the "
+                                 "output. Needs pysam")
+    p.add_argument("--bam-sliced", action="store_true",
+                   help="--bam holds only some regions (tools/bam_regions.py; for testing): keep the map's coverage "
+                        "track, the reads serve the copies and junctions only")
+    p.add_argument("--read-type", choices=["auto", "ont", "hifi"], default="auto",
+                   help="thresholds for --bam (ONT: SNVs away from homopolymers, base quality 15; HiFi: 20); auto "
+                        "reads the aligner preset or platform from the BAM header, else the base qualities [auto]")
+    p.add_argument("--read-depth", type=float,
+                   help="--bam: read depth of ordinary (diploid) sequence; default: from depth peaks over windows of "
+                        "the whole assembly (needs some ordinary sequence in a sliced BAM)")
     p.add_argument("--threads", type=int, default=8)
     p.add_argument("--work-dir", help="where alignments are kept and reused (default: OUT_DIR/work)")
     p.add_argument("--minimap2", help="path to minimap2 (default: PATH, then conda env pretext-autocurate)")
