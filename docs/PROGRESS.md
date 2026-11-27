@@ -2812,3 +2812,47 @@ there). The inversion detector calls nothing on scaffold_5.
   at 5.60 Mb); seven haplotig calls the curator kept in chromosomes (scaffold_194, 238, 523,
   667, 846, 643, 43). Most of the difference is the curator's 171 breaks (small haplotig
   cut-outs inside contigs, inversions), which the tool flags but applies only at gaps.
+
+## 2026-11-28: Flye's graph (gap fills) and graph-check
+
+Curator: icParCrui is Flye + purge_dups; neither Flye nor hifiasm gives a good haplotype
+assembly for it. Small-piece placement was weak and YaHS's order not checked. Files:
+icParCrui2.asm5.fl.asm.gfa (Flye graph, P lines), pgd.fa, purge_dups.log, dups.bed, hap.fa.
+
+- flye.py: Flye contigs as P paths over edges; each YaHS contig's first and last 5 kb aligned
+  (minimap2 -c) to Flye's contigs (96.5% of icParCrui's contig ends placed; 1 kb ends without
+  -c placed 85%: shared repeat edges at Flye contig ends tie, and estimated matches fail).
+- Gap fills (`run --flye-gfa`, single mode): a small scaffold whose ends lead to both sides of a
+  YaHS gap, unambiguously (both sides lead back; from the piece's ends any other contig end at
+  least twice as far; a branch at a gap side that does not reach the other side is no
+  competitor, nor is the other side reached through the purged allele), is inserted in the
+  graph's strand whatever its size or orientation ratio, unless Hi-C places it clearly
+  elsewhere (best/next 2) or the sequence has a haplotypic copy. Bubbles: one allele in, the
+  others Haplotigs. Distance limit `graph_fill_px` 3 / 10 / 40 px (curator: scale with the map,
+  not bp). icParCrui: 24 fills (scaffold_512/513 a bubble). Level 1 with the graph: 65 inserts
+  (48 without), junctions 53/80 supported by the curator (36/63), break recall 13% (9%); the
+  curator placed 2 of the 21 graph fills (846, 980), the rest he left out.
+- endgraph.py: one contig-end search for Flye and hifiasm (hifiasm: unitig graph, ends by
+  their outermost reads, contig-graph links direct, same haplotype only).
+- graph-check: every junction of the YaHS AGP and of savestates against the graph, with Hi-C
+  where it disputes one. icParCrui (Flye, contaminants left out): of 1,027 YaHS joins 208
+  confirmed, 25 via a piece, 28 contradicted by a large contig (2 with Hi-C agreeing: cut and
+  rejoin suggested, scaffold_9 12.17 Mb and scaffold_14 3.97 Mb), 76 a small piece at an end,
+  552 tips (the graph is silent; Hi-C alone). First versions called small pieces at ends
+  contradictions (most were loops: both ends of a small contig back at one contig end).
+- Curator's savestate_12: the curator is not ground truth ("sometimes imprecise or
+  overpurges"). 5 contigs he tagged Haplotig (contig_5629_1, 7836_1, 1746_1, 6150_1, 9681_1;
+  165-470 kb, 1.28 Mb) have no way round in the graph, no copy anywhere in the kept assembly,
+  and their purged allele in hap.fa covers 6-42%: possible over-purges. The tool keeps them.
+  Popping a bubble (one allele out) is fine (curator): a stretch the graph goes round is "ok".
+- Bug found on the way: an inverted piece's start_coord is its high end (first pixel in map
+  order); state_layout takes the range from the pixels.
+- hifiasm: xgTylRafi hic p_utg is mostly dead ends at contig ends (2,084 of 3,922 on unitigs
+  with no link): 3 of 1,601 YaHS joins confirmed. qqTroRaco: 79 of 221 confirmed, 30 joins at
+  scaffold ends; p_utg and r_utg give the same answers there.
+- run --flye-gfa now uses the graph beyond gap fills (graphcheck.GraphView, built once per
+  run): no cut on contact at a YaHS join the graph holds together (misjoins, weak junctions,
+  inversion ends), no insertion by contact into a confirmed join, no haplotig contig cut out
+  where the graph cannot go round it, joins between free scaffold ends the graph makes when
+  Hi-C end contact reaches graph_join_hic (0.6 / 0.4 / 0.25), and flag_cut rows where the
+  graph and Hi-C both put a join elsewhere. icParCrui results: next entry.

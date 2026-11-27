@@ -123,6 +123,8 @@ single-haplotype mode the rules pass reads `--level` for its insertion and inver
 | orientation ratio to apply an insertion | 1.4 | 1.2 | 1.15 |
 | smallest piece (px) whose insertion is applied, not only proposed | 20 | 15 | 8 |
 | lowest coverage (of the diploid level) at which a piece with no copy in the sequence is inserted (with a copy: 0.8) | 0.8 | 0.8 | 0.25 |
+| gap fill from Flye's graph (`--flye-gfa`): most sequence between the piece and either side of the gap, in pixels of the map (so it scales with genome size; 3 px is 16 kb at 5.2 kb per pixel) | 3 | 10 | 40 |
+| join the assembly graph makes between free scaffold ends (`--flye-gfa`): Hi-C end contact needed (1 = as adjacent sequence) | 0.6 | 0.4 | 0.25 |
 | inversion: contact across the reversed ends needed to apply (1 = adjacent) | 1.2 | 1.0 | 0.8 |
 | inversion: contact across the assembled ends allowed (0 = as far apart as the segment is long) | 0.2 | 0.3 | 0.4 |
 | inversion at a scaffold end (half a bow-tie): applied (two haplotypes: only if the homolog alignment agrees) | no | no | at 1.0 |
@@ -242,6 +244,24 @@ items after them.
   both ends; otherwise it is proposed (`flag_fill_gap`). A collapsed tandem repeat can look
   like a copy; telling it from a real haplotype needs read phasing, which the tool does not
   take yet.
+- **Flye's graph** (`--flye-gfa` with `--yahs-agp` and `--fasta`, single mode): the first
+  and last kb of every contig in the YaHS AGP are found on Flye's contigs (minimap2), and the
+  graph gives the nearest contig ends from each (through sequence purge_dups removed too). A
+  small scaffold whose start leads to the contig on one side of a gap and its end to the other,
+  unambiguously (both sides lead back to it; any other contig end is at least twice as far),
+  is inserted into that gap in the strand that gives (`insert` row, "Flye's graph: ..."),
+  unless the contact map places it clearly elsewhere or the sequence has a haplotypic copy of
+  it. Size and orientation on the map do not matter: pieces too small to see or orient well
+  are placed by the graph alone. Two pieces at one gap are a bubble: one goes in, the other is
+  its Haplotig.
+  The graph also guards the rest of the pass. A YaHS join it holds together (the two contigs
+  are each other's nearest end, or a small contig lies between them) is not cut on contact
+  (misjoins, weak junctions, inversion ends) and gets no insertion by contact (proposed
+  instead); a contig that looks like a haplotig but that the graph cannot go round (the only
+  copy of that sequence there) is not cut out; free scaffold ends the graph joins, each the
+  other's nearest, are joined with enough Hi-C end contact; and a join both the graph and Hi-C
+  put elsewhere is flagged (`flag_cut`, waypoint) for the curator. Popping a bubble (one
+  allele out) stays allowed.
 
 Cuts the sequence placed, and gapless joins, are written to `autocurate.breaks.tsv`. `asm
 --breaks` (and `run --pretext-to-asm`) uses them: a cut moves from its pixel (tens of kb) to
@@ -285,6 +305,8 @@ savestates are the best way to improve the rules.
     pretext-autocurate dump STATE --map MAP.pretext     # a savestate in readable form
     pretext-autocurate convert --map MAP --state STATE --to agp|tsv|state --out FILE
     pretext-autocurate asm --map MAP --state STATE --fasta ASM.fa --out-dir final [--breaks precur/autocurate.breaks.tsv]
+    pretext-autocurate graph-check --map MAP --yahs-agp AGP (--flye-gfa GFA --fasta ASM.fa | --gfa P_CTG.gfa --utg-gfa P_UTG.gfa) \
+        [--savestate STATE ...] [--contaminants LIST] --out junctions.graph.tsv
 
 `asm` builds the assembly files from a savestate (typically yours, after review) without
 exporting from PretextView: it writes the AGP PretextView would export and runs
@@ -298,6 +320,21 @@ next to the FASTA if there is none. Scaffolds too short to have a pixel in the m
 in a PretextView export; the tool's AGP lists them at the end, tagged `HAP1`/`HAP2` by
 their `H1_`/`H2_` prefix, so they join their haplotype instead of forming separate `h1`
 and `h2` assemblies.
+
+`graph-check` tests every join between two contigs against an assembly graph (Flye's
+`assembly_graph.gfa`, or hifiasm's contig and unitig graphs): the joins of the YaHS AGP the
+map was built from, and those of each savestate given (the tool's or a curator's). For each
+join the `graph` column says what the graph shows: `confirmed` (the two ends are each other's
+nearest contig end), `via_piece` (a small contig lies between them: a gap fill or an allele),
+`contradicted` (an end leads unambiguously to another large contig instead; the Hi-C end
+contact of both is given, and where Hi-C also prefers the graph's alternative the row
+suggests the cut and the rejoin), `loop_piece` / `piece_at_end` (a small contig hangs at an
+end: no dispute), and `tip`, `repeat`, `no_path` or `off_graph` where the graph cannot say
+(the join rests on Hi-C alone). Joins of the YaHS AGP that a savestate broke are listed
+when the graph confirms them: a stretch taken out that the graph goes round is a popped
+bubble (fine), one it cannot go round is a **possible over-purge** (that sequence's only
+copy). Free ends of two objects that the graph joins, each the other's nearest, are listed
+(`graph_join`) with their Hi-C contact. Nothing is changed: the TSV is for review.
 
 ## License
 

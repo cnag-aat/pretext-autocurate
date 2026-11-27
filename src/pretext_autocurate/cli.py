@@ -539,13 +539,49 @@ def _junctions(a, pt, st, prefix):
           file=sys.stderr)
 
 
+def _flye_graph(a, pt):
+    """`run --flye-gfa`: (gap fills, graphcheck.GraphView) from Flye's graph, or (None, None):
+    small scaffolds the graph puts into YaHS gaps (flye.find_fills), and the graph's view of
+    every YaHS join, of stretches set aside and of free scaffold ends. Non-target scaffolds
+    (--contaminants, --tiara) are left out."""
+    if not a.flye_gfa:
+        return None, None
+    from . import flye
+    from .graphcheck import GraphView
+    from .place import Params as PlaceParams
+    print(f"reading Flye's graph {a.flye_gfa} ...", file=sys.stderr)
+    kept = {}
+    try:
+        fills, info = flye.find_fills(a.flye_gfa, a.yahs_agp[0], a.fasta, pt.names,
+                                      os.path.join(a.work_dir or os.path.join(a.out_dir, "work"), "flye"),
+                                      threads=a.threads, minimap2=a.minimap2, max_px=PlaceParams().max_px,
+                                      npix={n: int(pt.scaffold_npix[i]) for i, n in enumerate(pt.names)},
+                                      leave_out=set(getattr(a, "non_target", ({}, {}))[0]), keep=kept)
+    except (ValueError, RuntimeError) as e:
+        sys.exit(f"error: {e}")
+    view = GraphView(pt, kept["eg"], kept["layout"])
+    n = collections.Counter(c["graph"] for c, _ in view.at.values())
+    print(f"Flye graph: {info['located']} of {info['contig_ends']} contig ends found on its contigs; "
+          f"{info['fills']} gap(s) a small scaffold fills ({info['bubbles']} with two or more: bubbles); YaHS joins "
+          f"{n['confirmed']} confirmed, {n['via_piece']} through a small contig, {n['contradicted']} contradicted; "
+          f"{len(view.free_joins)} join(s) between free scaffold ends", file=sys.stderr)
+    return fills, view
+
+
+def _graph_check(a):
+    from .graphcheck import cmd
+    cmd(a)
+
+
 def cmd_run(a):
     """`run`: the pre-curation pass. Analyses the first (MQ0) map in single or allhaps mode;
     writes per output directory (one per level with --sweep) decisions.tsv, review.tsv, an AGP,
     run.txt, and a savestate for every map given (and every --add-tracks copy)."""
     from .curate import curate_single, write_decisions
-    if bool(a.gfa) != bool(a.yahs_agp):
-        sys.exit("error: --gfa and --yahs-agp go together (the AGPs say where the graph's contigs are)")
+    if bool(a.gfa or a.flye_gfa) != bool(a.yahs_agp):
+        sys.exit("error: --gfa / --flye-gfa and --yahs-agp go together (the AGPs say where the graph's contigs are)")
+    if a.flye_gfa and (a.mode != "single" or not a.fasta or len(a.yahs_agp) != 1 or a.gfa):
+        sys.exit("error: --flye-gfa is for single mode, with --fasta and one --yahs-agp (and no --gfa)")
     if a.pretext_to_asm:
         if not a.fasta:
             sys.exit("error: --pretext-to-asm needs --fasta (the assembly the maps were made from)")
@@ -755,8 +791,9 @@ def cmd_run(a):
             print(f"sweep summary: {os.path.join(a.out_dir, a.prefix + '.sweep.tsv')}", file=sys.stderr)
         return
     _non_target(a, pt)
+    fills, view = _flye_graph(a, pt)
     decisions, st = curate_single(pt, apply_inserts=a.apply_inserts, level=a.level, fasta=a.fasta, threads=a.threads,
-                                  reads=_bam_reads(a))
+                                  reads=_bam_reads(a), graph_fills=fills, graph=view)
     os.makedirs(a.out_dir, exist_ok=True)
     prefix = os.path.join(a.out_dir, a.prefix)
     _tag_non_target(a, pt, st, prefix)
@@ -827,7 +864,7 @@ def _maybe_asm(a, agp, out_dir, names, breaks=None):
         return
     try:
         asm.build(a.fasta, agp, os.path.join(out_dir, "assembly"), a.asm_name, exe=a.pretext_to_asm_path,
-                  extra=a.asm_args, gfa=a.gfa, yahs_agp=a.yahs_agp, names=names, utg_gfa=a.utg_gfa,
+                  extra=a.asm_args, gfa=a.gfa, yahs_agp=a.yahs_agp if a.gfa else [], names=names, utg_gfa=a.utg_gfa,
                   fill_gaps=a.fill_gaps, breaks=breaks)
     except RuntimeError as e:
         sys.exit(f"error: {e}")
@@ -1008,10 +1045,31 @@ def main(argv=None):
     p.add_argument("--tiara-path", help="path to tiara (default: PATH, then conda envs tiara-x86, tiara)")
     _asm_args(p)
     _graph_args(p)
+    p.add_argument("--flye-gfa", help="single mode: Flye's assembly_graph.gfa (with P lines), with --fasta and the YaHS AGP "
+                                       "(--yahs-agp) of the contigs in the map: a small scaffold whose two ends the graph "
+                                       "leads to the contigs on either side of a gap is inserted there")
     p.add_argument("--pretext-to-asm", action="store_true",
                    help="also build the assembly from this pre-curation (needs --fasta and pretext-to-asm): "
                         "OUT_DIR/assembly/NAME.1.* (with --sweep, one per level directory)")
     p.set_defaults(fn=cmd_run)
+    p = sub.add_parser("graph-check", help="every join between contigs in the YaHS AGP and in savestates, against "
+                                           "Flye's or hifiasm's graph, with Hi-C where the graph disputes one (report)")
+    p.add_argument("--map", required=True, help="the MQ0 map (.pretext) of the YaHS scaffolds")
+    p.add_argument("--yahs-agp", action="append", required=True,
+                   help="YaHS AGP of the map's scaffolds (two haplotypes: one per haplotype, as for run)")
+    p.add_argument("--flye-gfa", help="Flye's assembly_graph.gfa (with P lines); needs --fasta")
+    p.add_argument("--fasta", help="the scaffolds of the map (with --flye-gfa: to find the contigs on Flye's graph)")
+    p.add_argument("--gfa", action="append", default=[], help="hifiasm contig graph(s) (*.p_ctg.gfa, noseq is enough; "
+                                                              "with the A lines), with --utg-gfa")
+    p.add_argument("--utg-gfa", help="hifiasm unitig graph (*.p_utg.gfa, noseq is enough)")
+    p.add_argument("--savestate", action="append", default=[], help="a savestate whose layout to check too (repeat)")
+    p.add_argument("--out", required=True, help="output TSV")
+    p.add_argument("--no-hic", action="store_true", help="skip the Hi-C end contact")
+    p.add_argument("--contaminants", help="non-target sequences to leave out (a name per line, as for run)")
+    p.add_argument("--work-dir", help="for the Flye contigs and their alignment (default: work/ beside --out)")
+    p.add_argument("--threads", type=int, default=4)
+    p.add_argument("--minimap2", help="path to minimap2 (default: PATH, then conda env pretext-autocurate)")
+    p.set_defaults(fn=_graph_check)
     p = sub.add_parser("asm", help="savestate -> PretextView-style AGP -> assembly FASTA/AGP files with pretext-to-asm "
                                    "(sanger-tol/agp-tpf-utils)")
     p.add_argument("--map", required=True)

@@ -171,6 +171,17 @@ SINGLE_THRESHOLDS = {
     "move_line": (0.35, 0.25, 0.2, "displaced stretch: line contact (over adjacent sequence) at least"),
     "move_ratio": (4.0, 3.0, 2.0, "displaced stretch: line contact over contact with its own sides"),
     "move_spec": (2.0, 1.5, 1.3, "displaced stretch: line over the next best place"),
+    # Gap fills from Flye's graph (flye.py; curator, 2026-11-28, icParCrui): a small scaffold whose
+    # two ends lead along the graph to the contigs on either side of a YaHS gap, unambiguously (the
+    # sides lead back to it, other ends at least twice as far), is placed whatever its size or
+    # orientation on the map. The sequence between (mostly purge_dups' trimming or the purged other
+    # allele; curator's scaffold_846 and 980: 44 and 36 kb) is limited in pixels, so the bar scales
+    # with the map: 3 / 10 / 40 px are 16 / 52 / 210 kb on icParCrui (5.2 kb per pixel).
+    "graph_fill_px": (3, 10, 40, "gap fill from Flye's graph: most sequence (px) between the piece and either side"),
+    # Joins between free scaffold ends the graph makes (each the other's nearest, unambiguously):
+    # made when the Hi-C end contact (1 = as adjacent sequence) reaches this. icParCrui: the five
+    # such joins graph-check found had 0.95-1.54.
+    "graph_join_hic": (0.6, 0.4, 0.25, "join the assembly graph makes between free scaffold ends: Hi-C end contact needed"),
 }
 
 
@@ -552,9 +563,121 @@ def _reads_at_candidates(reads, cands, copy_calls):
     return dict(zip(names, reads.many(jobs)))
 
 
+def _graph_veto(graph, c):
+    """A cut on contact at a join the assembly graph holds together is not made (flagged)."""
+    if graph is None or not c.apply:
+        return
+    held = graph.holds(c.after_px)
+    if held:
+        c.apply = False
+        c.reason += f"; {held}: not cut"
+
+
+def _graph_joins(graph, raw, pt, joins, chains, inv_units, min_hic):
+    """Joins the graph makes between free ends of YaHS scaffolds (graph.free_joins): made when
+    both pieces are joinable (150 px or more, not in an applied rearrangement), their ends free,
+    and the Hi-C end contact reaches `min_hic`; reported as a flagged join otherwise. Appended
+    to `joins` (Join rows); `chains` updated."""
+    from .graphcheck import HiC
+    from .join import Join
+    H = HiC(raw, graph.layout)
+    have = {frozenset({(j.a, j.a_end), (j.b, j.b_end)}): j for j in joins}
+    for fj in graph.free_joins:
+        units = []
+        for sc, e in ((fj["a"], fj["a_end"]), (fj["b"], fj["b_end"])):
+            if sc not in raw.names:
+                break
+            r = raw.names.index(sc)
+            px = int(raw.scaffold_start[r] + (0 if e == "h" else raw.scaffold_npix[r] - 1))
+            units.append((int(pt.orig_scaffold[px]), e))
+        if len(units) != 2:
+            continue
+        (u, eu), (v, ev) = units
+        if pt.scaffold_npix[u] < 150 or pt.scaffold_npix[v] < 150 or u in inv_units or v in inv_units:
+            continue
+        hic = H.join(*fj["ends"])
+        what = (f"the assembly graph joins {fj['ends'][0][0]} and {fj['ends'][1][0]} ({fj['bp'] / 1e3:.1f} kb between), "
+                f"each the other's nearest end; Hi-C end contact " + ("n/a" if hic is None else f"{hic:.2f}"))
+        k = frozenset({(u, eu), (v, ev)})
+        if k in have:
+            have[k].reason += "; " + what
+            continue
+        if hic is not None and hic >= min_hic:
+            ok = _link(chains, u, v, eu, ev)
+            j = Join(u, eu, v, ev, hic, 0.0, ok, what + ("; joined" if ok else
+                                                         "; an end is already joined by contact: not made"))
+        else:
+            j = Join(u, eu, v, ev, hic if hic is not None else 0.0, 0.0, False,
+                     what + f"; below {min_hic:.2f}: not made")
+        joins.append(j)
+
+
+def _graph_rejoins(graph, raw, proposals, ratio=2.0, floor=0.3):
+    """flag_cut rows where the graph joins one end of a YaHS join to a large contig elsewhere and
+    Hi-C prefers that too (the join's contact at most 1/ratio of the alternative's, which is at
+    least `floor`); waypoints at those gaps. Not applied: a cut and a rejoin for the curator."""
+    from .graphcheck import HiC
+    H = HiC(raw, graph.layout)
+    out = []
+    for q, (c, j) in sorted(graph.at.items()):
+        if c["graph"] != "contradicted":
+            continue
+        side, other, dz = c["other"]
+        L, R = j["left"], j["right"]
+        hj = H.join(L, R)
+        ho = H.join(side, other) if side == L else H.join(other, side)
+        if hj is None or ho is None or ho < ratio * hj or ho < floor:
+            continue
+        sc = graph.layout.place[L[0]].scaffold
+        bp = graph.layout.place[L[0]].end
+        proposals.append(q)
+        out.append(Decision(sc, 0, 0, "flag_cut", sc, bp, "", "low",
+                            f"the assembly graph joins {side[0]} to {other[0]} ({graph.layout.place[other[0]].scaffold}, "
+                            f"{dz / 1e3:.1f} kb between) and nothing to the contig next to it here; Hi-C end contact "
+                            f"{ho:.2f} there against {hj:.2f} here: cut here and rejoin there? (not applied)"))
+    return out
+
+
+def _graph_fill_choice(raw, pt, places, fills, max_bp):
+    """From `flye.find_fills` output: ({piece: (fill, piece record)} to insert, {piece: (fill,
+    name of the inserted allele)} for the other alleles of a bubble). A fill qualifies when every
+    piece is within `max_bp` of both sides and the graph is unambiguous there (`unique`). Each
+    fill gets `after_px` (the original pixel holding the left contig's last base) and `text`."""
+    ins, sib = {}, {}
+    if not fills:
+        return ins, sib
+    ridx = {n: i for i, n in enumerate(raw.names)}
+    for f in fills:
+        if f["scaffold"] not in ridx:
+            continue
+        ps = [p for p in f["pieces"] if p["name"] in places and pt.parent_of(p["name"]) == (p["name"], 0)]
+        ps = [p for p in ps if max(p["bp_left"], p["bp_right"]) <= max_bp and p.get("unique", p["back"])]
+        if not ps:
+            continue
+        r = ridx[f["scaffold"]]
+        f["after_px"] = int(raw.scaffold_start[r] + min((f["gap_bp"] - 1) // raw.bp_per_pix, raw.scaffold_npix[r] - 1))
+        for p in ps:
+            p["near"] = max(p["bp_left"], p["bp_right"]) <= 3 * raw.bp_per_pix
+        at_gap = lambda p: (places[p["name"]].call == "localised"
+                            and abs(places[p["name"]].after_px - f["after_px"]) <= 3)
+        ps.sort(key=lambda p: (not at_gap(p), -places[p["name"]].length_bp))
+        keep = ps[0]
+        f["text"] = (f"Flye's graph: its {'start' if keep['strand'] == '+' else 'end'} leads to {f['left']} "
+                     f"({keep['bp_left'] / 1e3:.1f} kb between) and its {'end' if keep['strand'] == '+' else 'start'} "
+                     f"to {f['right']} ({keep['bp_right'] / 1e3:.1f} kb), the contigs on either side of the YaHS gap "
+                     f"at {f['scaffold']} {f['gap_bp'] / 1e6:.2f} Mb, which both lead back to it; "
+                     + (f"the next other contig end {keep['alt_bp'] / 1e3:.0f} kb away" if keep.get("alt_bp") is not None
+                        else "no other contig end within reach"))
+        ins[keep["name"]] = (f, keep)
+        for p in ps[1:]:
+            sib[p["name"]] = (f, keep["name"])
+    return ins, sib
+
+
 def curate_single(pt, hap_params=None, place_params=None, unloc_min_px=3, cov_low=0.8,
                   orient_strict=None, apply_inserts=False, do_cuts=True, do_joins=True, insert_min_px=None,
-                  insert_orient=None, level=0.5, fasta=None, threads=4, minimap2=None, reads=None):
+                  insert_orient=None, level=0.5, fasta=None, threads=4, minimap2=None, reads=None,
+                  graph_fills=None, graph=None):
     """Returns (decisions, savestate). The savestate holds edits, paint, tags, waypoints, and
     `st.exact_breaks`: cuts and gapless joins placed to the base by the sequence (rows for
     `breaks.write`; not part of the savestate file).
@@ -583,6 +706,20 @@ def curate_single(pt, hap_params=None, place_params=None, unloc_min_px=3, cov_lo
     ratio needed to consider an insertion at all. `do_cuts` / `do_joins` switch off stages.
     `level` (0 conservative .. 1 aggressive) sets `orient_strict`, `insert_orient` and
     `insert_min_px` from SINGLE_THRESHOLDS unless they are given.
+
+    `graph_fills`: small scaffolds Flye's graph puts into YaHS gaps (`flye.find_fills`). Unambiguous
+    ones within `graph_fill_px` (times the pixel size) of both sides they are inserted there in the strand the graph gives, whatever
+    their size or orientation ratio, unless the contact map places them clearly elsewhere or the
+    sequence has a haplotypic copy of them. Several pieces at one gap are the alleles of a bubble:
+    one is inserted (the one placed there by contact, else the longer), the others are its Haplotigs.
+
+    `graph`: the assembly graph's view of the YaHS joins (`graphcheck.GraphView`, `run --flye-gfa`).
+    A join the graph holds together (the two contigs are each other's nearest, or a small contig
+    lies between them) is not cut on contact (misjoins, weak junctions, inversion ends) and gets
+    no insertion by contact; a contig called a haplotig that the graph cannot go round (the only
+    path through there) is not cut out (curator, 2026-11-28: popping a bubble is fine, over-purging
+    is not); joins the graph makes between free scaffold ends are made with enough Hi-C end
+    contact (`graph_join_hic`); a join the graph and Hi-C both put elsewhere is flagged.
     """
     th = single_thresholds(level)
     orient_strict = th["orient_strict"] if orient_strict is None else orient_strict
@@ -594,7 +731,16 @@ def curate_single(pt, hap_params=None, place_params=None, unloc_min_px=3, cov_lo
     cuts = detect_misjoins(raw, signal=sg_raw) if do_cuts else []
     for c in cuts:                      # contact alone: long reads across it as assembled veto it
         _veto_cut(reads, raw, c)
+        _graph_veto(graph, c)
     contig_haps = detect_contig_haplotigs(raw, sg_raw) if do_cuts else []
+    kept_haps = []                      # haplotig contigs the graph cannot go round: kept in
+    if graph is not None:
+        for h in list(contig_haps):
+            s0 = int(raw.scaffold_start[raw.names.index(h.scaffold)])
+            w = graph.way_round(h.scaffold, (h.start_px - s0) * raw.bp_per_pix, (h.end_px - s0 + 1) * raw.bp_per_pix)
+            if w is not None and w[0] == "none":
+                contig_haps.remove(h)
+                kept_haps.append(h)
     for h in contig_haps:           # cut at the gaps on both sides of a haplotig contig
         s0 = int(raw.scaffold_start[raw.names.index(h.scaffold)])
         for q in (h.start_px - 1, h.end_px):    # cut after q; skip scaffold ends (no cut)
@@ -651,6 +797,7 @@ def curate_single(pt, hap_params=None, place_params=None, unloc_min_px=3, cov_lo
                             "weak junction; a piece next to it fits better elsewhere or reversed" if ok else
                             "weak junction, but the pieces fit best as assembled (possible insertion site): not cut"))
             _veto_cut(reads, raw, cuts[-1])
+            _graph_veto(graph, cuts[-1])
     # Inversions inside the pieces made so far (a segment crossing a cut is no inversion). An
     # applied one is cut at both ends (left_q / right_q: cut after; None at a scaffold end) and
     # rejoined reversed after the joins; weaker ones are proposed with waypoints.
@@ -689,6 +836,12 @@ def curate_single(pt, hap_params=None, place_params=None, unloc_min_px=3, cov_lo
                 veto, inv_reads[id(v)] = _inversion_reads(reads, raw, raw.names[int(so[a_])], bp0, bp1, ends)
                 if veto and apply:
                     apply, inv_vetoed = False, inv_vetoed | {id(v)}
+            held = [graph.holds(q) for q in (lq, rq) if graph is not None and q is not None]
+            held = [x for x in held if x]
+            if held and apply:
+                apply, inv_vetoed = False, inv_vetoed | {id(v)}
+                inv_reads[id(v)] = ((inv_reads[id(v)] + "; ") if id(v) in inv_reads else "") + \
+                    "; ".join(held) + ": not applied"
             inversions.append((v, apply, lq, rq))
             if apply:
                 a_, b_ = (lq + 1 if lq is not None else v.start_px), (rq if rq is not None else v.end_px)
@@ -907,6 +1060,8 @@ def curate_single(pt, hap_params=None, place_params=None, unloc_min_px=3, cov_lo
         joins[:] = [j for j in joins if not ({(j.a, j.a_end), (j.b, j.b_end)} & own)]
         big_haps.append((name, h, u, rc))
 
+    if graph is not None and do_joins:
+        _graph_joins(graph, raw, pt, joins, chains, inv_units, th["graph_join_hic"])
     possible = []        # scaffold indices flagged as borderline haplotigs (vertPaint tag only)
     moved = {}           # scaffold index -> (kind, anchor index, after_px, strand)
     decisions = []
@@ -1014,6 +1169,16 @@ def curate_single(pt, hap_params=None, place_params=None, unloc_min_px=3, cov_lo
         if not j.accepted:                      # waypoints at both ends of a flagged join
             for u, e in ((j.a, j.a_end), (j.b, j.b_end)):
                 proposals.append(int(pt.scaffold_start[u] + (0 if e == "h" else pt.scaffold_npix[u] - 1)))
+    for h in kept_haps:
+        s0 = int(raw.scaffold_start[raw.names.index(h.scaffold)])
+        bp0 = int((h.start_px - s0) * raw.bp_per_pix)
+        decisions.append(Decision(h.scaffold, h.end_px - h.start_px + 1, 0, "none", h.scaffold, bp0, "", "medium",
+                                  f"contig at {bp0 / 1e6:.2f}-{(h.end_px - s0 + 1) * raw.bp_per_pix / 1e6:.2f} Mb looks like a "
+                                  f"haplotig on contact (copy {abs(h.offset_px)} px away, coverage {h.cov:.2f}, line "
+                                  f"{h.line:.2f}), but the assembly graph has no way round it: the only copy of that "
+                                  f"sequence there, kept in (not cut out as a Haplotig)"))
+    if graph is not None:
+        decisions += _graph_rejoins(graph, raw, proposals)
     n_cut_rows = len(decisions)
     for name, cc in copy_calls.items():          # fills with a thin copy at one end: proposed only
         if cc.kind != "fill_weak":
@@ -1083,6 +1248,7 @@ def curate_single(pt, hap_params=None, place_params=None, unloc_min_px=3, cov_lo
                                   h.partner, int(h.partner_bp), "", h.call.split("_")[1],
                                   ev + f"; too large to place ({int(pt.scaffold_npix[u])} px): tagged Haplotig on contact "
                                        f"and coverage, kept out of the joins"))
+    gfill, gsib = _graph_fill_choice(raw, pt, places, graph_fills, th["graph_fill_px"] * raw.bp_per_pix)
     for name, pl in places.items():
         h = haps.get(name)
         is_hap = (h is not None and h.call in ("haplotig_high", "haplotig_medium")) or name in forced
@@ -1122,6 +1288,32 @@ def curate_single(pt, hap_params=None, place_params=None, unloc_min_px=3, cov_lo
         if low_ok and pl.call == "localised" and not is_hap:
             ev += (f"; low coverage ({pl.cov:.2f}) but no haplotypic copy in the sequence: sequence one "
                    f"haplotype carries (level allows down to {cov_nocopy:.2f})")
+        if name in gsib:
+            f, keep = gsib[name]
+            A = int(pt.orig_scaffold[f["after_px"]])
+            moved[idx[name]] = ("Haplotig", A, -1, "+")
+            row.update(target=pt.names[A], target_bp=int(round((pt.rel_coord[f["after_px"]] + 1) * pt.bp_per_pix)))
+            decisions.append(Decision(**row, action="attach_haplotig", confidence="medium",
+                                      evidence=ev + f"; {f['text']}; {keep} fills the gap too (a bubble): the other "
+                                      f"allele, {keep} inserted"))
+            continue
+        if name in gfill:
+            f, p = gfill[name]
+            other = pl.call == "localised" and pt.parent_of(pl.anchor)[0] != f["scaffold"] and pl.ratio >= 2
+            copy = cc is not None and cc.kind == "copy"
+            if other or copy:
+                ev += (f"; {f['text']}; not inserted: " + ("the contact map places it clearly elsewhere"
+                       if other else f"the sequence has a haplotypic copy of it ({cc.partner})"))
+            else:
+                A = int(pt.orig_scaffold[f["after_px"]])
+                moved[idx[name]] = ("", A, f["after_px"], p["strand"])
+                row.update(target=pt.names[A], strand=p["strand"],
+                           target_bp=int(round((pt.rel_coord[f["after_px"]] + 1) * pt.bp_per_pix)))
+                if is_hap:
+                    ev += "; haplotig call on contact and coverage overruled: nothing else in the sequence fills the gap"
+                decisions.append(Decision(**row, action="insert", confidence="high" if p["near"] else "medium",
+                                          evidence=ev + "; " + f["text"]))
+                continue
         if pl.call == "unplaced":
             if is_hap:
                 decisions.append(Decision(**row, action="tag_haplotig", confidence=conf,
@@ -1134,6 +1326,13 @@ def curate_single(pt, hap_params=None, place_params=None, unloc_min_px=3, cov_lo
         if is_hap:
             moved[idx[name]] = ("Haplotig", A, -1, "+")
             decisions.append(Decision(**row, action="attach_haplotig", confidence=conf, evidence=ev))
+        elif pl.call == "localised" and cov_fine and graph is not None and graph.confirmed(pl.after_px):
+            moved[idx[name]] = ("Unloc", A, -1, "+")
+            proposals.append(pl.after_px)
+            row["strand"] = pl.strand
+            decisions.append(Decision(**row, action="attach_unloc", confidence="medium",
+                                      evidence=ev + f"; localised at a gap, but {graph.holds(pl.after_px)}: not "
+                                      f"inserted there (proposed, waypoint)"))
         elif pl.call == "localised" and pl.orient >= orient_strict and cov_fine:
             row["strand"] = pl.strand
             ev += f"; orientation ratio {pl.orient:.2f}"
