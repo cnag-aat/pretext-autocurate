@@ -102,5 +102,36 @@ class InputJunctionsTest(unittest.TestCase):
         self.assertEqual((j["left"], j["right"]), (("A", "+"), ("B", "+")))   # leaving B backwards = '+' for a '-' contig
 
 
+class ChainEndsTest(unittest.TestCase):
+    def test_free_ends(self):
+        from pretext_autocurate.curate import _free_ends, _link
+        chains = []
+        self.assertTrue(_link(chains, 0, 1, "t", "t"))          # 0 forward, then 1 reversed
+        self.assertEqual(_free_ends(chains, [0, 1, 2]), {(0, "h"), (1, "h"), (2, "h"), (2, "t")})
+        self.assertTrue(_link(chains, 2, 1, "t", "h"))          # a free end it named is one _link takes
+        self.assertEqual(_free_ends(chains, [0, 1, 2]), {(0, "h"), (2, "h")})
+
+    def test_exit_at_and_mate(self):
+        from pretext_autocurate.graphcheck import GraphView
+        gv = object.__new__(GraphView)
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "y.agp")
+            with open(p, "w") as f:
+                f.write("s1\t1\t100\t1\tW\tA\t1\t100\t+\ns1\t101\t200\t2\tN\t100\tscaffold\tyes\tproximity_ligation\n"
+                        "s1\t201\t300\t3\tW\tB\t1\t100\t-\n")
+            gv.layout = Layout([p])
+        self.assertEqual(gv.exit_at("s1", 0, "h", 10), ("A", "-"))
+        self.assertEqual(gv.exit_at("s1", 104, "t", 10), ("A", "+"))
+        self.assertEqual(gv.exit_at("s1", 200, "h", 10), ("B", "+"))   # leaving a reversed contig backwards
+        self.assertIsNone(gv.exit_at("s1", 150, "t", 10))               # inside a gap / contig: no end
+        gv.max_join_bp = 300_000
+        gv.eg = graph([("a", "+", "b", "+")], {"a": 100, "b": 100}, {**ends("A", "a"), **ends("B", "b")})
+        self.assertEqual(gv.mate(("A", "+")), (0, ("B", "-")))
+        self.assertIsNone(gv.mate(("A", "-")))                          # a tip
+        gv.eg = graph([("a", "+", "b", "+"), ("a", "+", "c", "+")], {"a": 100, "b": 100, "c": 100},
+                      {**ends("A", "a"), **ends("B", "b"), **ends("C", "c")})
+        self.assertIsNone(gv.mate(("A", "+")))                          # two ends as near: ambiguous
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2855,4 +2855,28 @@ icParCrui2.asm5.fl.asm.gfa (Flye graph, P lines), pgd.fa, purge_dups.log, dups.b
   inversion ends), no insertion by contact into a confirmed join, no haplotig contig cut out
   where the graph cannot go round it, joins between free scaffold ends the graph makes when
   Hi-C end contact reaches graph_join_hic (0.6 / 0.4 / 0.25), and flag_cut rows where the
-  graph and Hi-C both put a join elsewhere. icParCrui results: next entry.
+  graph and Hi-C both put a join elsewhere. icParCrui results: done, next entry.
+
+## 2026-11-28 (night): graph rules in run, icParCrui results
+
+- Full test suite: 195 tests OK.
+- icParCrui against the curator's savestate_12 (junctions: tool's joins he also has; his joins
+  the tool reproduces; breaks precision / recall):
+
+  | level | run | junctions | reproduced | breaks P / R | cut | join | insert | haplotig |
+  |---|---|---|---|---|---|---|---|---|
+  | 1 | no graph | 36/63 | 85/130 | 23% / 9% | 44 | 11 | 48 | 86 |
+  | 1 | gap fills | 53/80 | 85/130 | 23% / 13% | 44 | 11 | 65 | 85 |
+  | 1 | graph rules | 56/84 | 89/130 | 25% / 13% | 32 | 8 | 70 | 80 |
+  | 0.5 | no graph | 15/31 | 80/130 | 17% / 5% | 42 | 10 | 14 | 85 |
+  | 0.5 | graph rules | 35/51 | 83/130 | 21% / 8% | 30 | 7 | 35 | 79 |
+
+- What the rules did (same at both levels): 6 haplotig contigs kept in, no way round in the
+  graph (scaffold_3 4.58 and 6.26 Mb, scaffold_6 12.05, 12.46 and 13.80 Mb, scaffold_7 2.24 Mb);
+  that is the 12 fewer cuts and the 3-4 fewer joins (the joins that closed their gaps). 2 rejoin
+  flags (scaffold_9 12.17 Mb, scaffold_14 3.97 Mb), 1 insertion into a confirmed join proposed
+  instead (scaffold_1436). No contact cut fell on a join the graph holds together.
+- No join between free scaffold ends: on the YaHS input the graph pairs only scaffold_8 and
+  scaffold_1619 (15.7 kb, under the 150 px floor). The graph joins graph-check finds at the ends
+  of the tool's and the curator's chromosomes (5, Hi-C 0.95-1.38) exist only after joins.
+  Next: look for graph joins again at the free ends of the chains after the contact joins.

@@ -124,7 +124,7 @@ single-haplotype mode the rules pass reads `--level` for its insertion and inver
 | smallest piece (px) whose insertion is applied, not only proposed | 20 | 15 | 8 |
 | lowest coverage (of the diploid level) at which a piece with no copy in the sequence is inserted (with a copy: 0.8) | 0.8 | 0.8 | 0.25 |
 | gap fill from Flye's graph (`--flye-gfa`): most sequence between the piece and either side of the gap, in pixels of the map (so it scales with genome size; 3 px is 16 kb at 5.2 kb per pixel) | 3 | 10 | 40 |
-| join the assembly graph makes between free scaffold ends (`--flye-gfa`): Hi-C end contact needed (1 = as adjacent sequence) | 0.6 | 0.4 | 0.25 |
+| join the assembly graph makes between free chain ends, after the joins by contact (`--flye-gfa`): Hi-C end contact needed (1 = as adjacent sequence) | 0.6 | 0.4 | 0.25 |
 | inversion: contact across the reversed ends needed to apply (1 = adjacent) | 1.2 | 1.0 | 0.8 |
 | inversion: contact across the assembled ends allowed (0 = as far apart as the segment is long) | 0.2 | 0.3 | 0.4 |
 | inversion at a scaffold end (half a bow-tie): applied (two haplotypes: only if the homolog alignment agrees) | no | no | at 1.0 |
@@ -258,8 +258,9 @@ items after them.
   are each other's nearest end, or a small contig lies between them) is not cut on contact
   (misjoins, weak junctions, inversion ends) and gets no insertion by contact (proposed
   instead); a contig that looks like a haplotig but that the graph cannot go round (the only
-  copy of that sequence there) is not cut out; free scaffold ends the graph joins, each the
-  other's nearest, are joined with enough Hi-C end contact; and a join both the graph and Hi-C
+  copy of that sequence there) is not cut out; after the joins by contact, free chain ends the
+  graph joins (each the other's nearest, unambiguously; a chain of 150 px or more on each side,
+  one of them 1 Mb) are joined with enough Hi-C end contact; and a join both the graph and Hi-C
   put elsewhere is flagged (`flag_cut`, waypoint) for the curator. Popping a bubble (one
   allele out) stays allowed.
 

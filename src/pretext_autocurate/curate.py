@@ -178,10 +178,11 @@ SINGLE_THRESHOLDS = {
     # allele; curator's scaffold_846 and 980: 44 and 36 kb) is limited in pixels, so the bar scales
     # with the map: 3 / 10 / 40 px are 16 / 52 / 210 kb on icParCrui (5.2 kb per pixel).
     "graph_fill_px": (3, 10, 40, "gap fill from Flye's graph: most sequence (px) between the piece and either side"),
-    # Joins between free scaffold ends the graph makes (each the other's nearest, unambiguously):
+    # Joins the graph makes between free chain ends after the joins by contact (each the other's
+    # nearest, unambiguously):
     # made when the Hi-C end contact (1 = as adjacent sequence) reaches this. icParCrui: the five
     # such joins graph-check found had 0.95-1.54.
-    "graph_join_hic": (0.6, 0.4, 0.25, "join the assembly graph makes between free scaffold ends: Hi-C end contact needed"),
+    "graph_join_hic": (0.6, 0.4, 0.25, "join the assembly graph makes between free chain ends: Hi-C end contact needed"),
 }
 
 
@@ -573,43 +574,81 @@ def _graph_veto(graph, c):
         c.reason += f"; {held}: not cut"
 
 
-def _graph_joins(graph, raw, pt, joins, chains, inv_units, min_hic):
-    """Joins the graph makes between free ends of YaHS scaffolds (graph.free_joins): made when
-    both pieces are joinable (150 px or more, not in an applied rearrangement), their ends free,
-    and the Hi-C end contact reaches `min_hic`; reported as a flagged join otherwise. Appended
-    to `joins` (Join rows); `chains` updated."""
+def _free_ends(chains, units):
+    """Free chain ends among `units`: {(unit, 'h' / 't')}; a unit in no chain has both ends free
+    (chains as `_link` keeps them: lists of (unit, reversed))."""
+    out, inch = set(), set()
+    for ch in chains:
+        (a, ra), (b, rb) = ch[0], ch[-1]
+        out |= {(a, "t" if ra else "h"), (b, "h" if rb else "t")}
+        inch |= {u for u, _ in ch}
+    for u in units:
+        if u not in inch:
+            out |= {(u, "h"), (u, "t")}
+    return out
+
+
+def _graph_joins(graph, raw, pt, joins, chains, skip, min_hic, min_px=150):
+    """Joins the graph makes between free chain ends, after the joins by contact: at each free
+    end of a chain (or of a piece in none) that is a contig end, the graph's mate
+    (`GraphView.mate`: each the other's nearest, unambiguously); made when that mate is a free
+    chain end too, of another chain, both chains are joinable (`min_px` or more) and the larger
+    is an object (`graph.min_object_bp`), and the Hi-C end contact reaches `min_hic`; reported
+    as a join not made otherwise. Closest pairs first. Units in `skip` (rearranged, to be
+    placed, haplotigs) take no part. Appended to `joins` (a contact join row with the same
+    ends gets the note, and is made if it was not); `chains` updated."""
     from .graphcheck import HiC
     from .join import Join
-    H = HiC(raw, graph.layout)
+    npx, bpp = pt.scaffold_npix, pt.bp_per_pix
+    units = [u for u in range(len(pt.names)) if npx[u] > 0 and u not in skip]
+    ends = {}                                   # contig exit -> (unit, end)
+    for u, e in _free_ends(chains, units):
+        if u in skip or npx[u] == 0:
+            continue
+        par, off = pt.parent_of(pt.names[u])
+        x = graph.exit_at(par, (off if e == "h" else off + int(npx[u])) * bpp, e, 1.5 * bpp)
+        if x is not None:
+            ends[x] = (u, e)
+    cand = []
+    for x, (u, eu) in ends.items():
+        m = graph.mate(x)
+        if m is None or m[1] not in ends or not x < m[1]:
+            continue
+        v, ev = ends[m[1]]
+        if u != v:
+            cand.append((m[0], x, m[1], u, eu, v, ev))
+
+    def size(u):
+        k = _find_chain(chains, u)
+        return int(npx[u]) if k is None else sum(int(npx[s]) for s, _ in chains[k])
+
     have = {frozenset({(j.a, j.a_end), (j.b, j.b_end)}): j for j in joins}
-    for fj in graph.free_joins:
-        units = []
-        for sc, e in ((fj["a"], fj["a_end"]), (fj["b"], fj["b_end"])):
-            if sc not in raw.names:
-                break
-            r = raw.names.index(sc)
-            px = int(raw.scaffold_start[r] + (0 if e == "h" else raw.scaffold_npix[r] - 1))
-            units.append((int(pt.orig_scaffold[px]), e))
-        if len(units) != 2:
+    H = HiC(raw, graph.layout)
+    for dz, x, y, u, eu, v, ev in sorted(cand):
+        su, sv = size(u), size(v)
+        if min(su, sv) < min_px or max(su, sv) * bpp < graph.min_object_bp:
             continue
-        (u, eu), (v, ev) = units
-        if pt.scaffold_npix[u] < 150 or pt.scaffold_npix[v] < 150 or u in inv_units or v in inv_units:
+        ku, kv = _find_chain(chains, u), _find_chain(chains, v)
+        if ku is not None and ku == kv:
             continue
-        hic = H.join(*fj["ends"])
-        what = (f"the assembly graph joins {fj['ends'][0][0]} and {fj['ends'][1][0]} ({fj['bp'] / 1e3:.1f} kb between), "
-                f"each the other's nearest end; Hi-C end contact " + ("n/a" if hic is None else f"{hic:.2f}"))
+        hic = H.join(x, y)
+        what = (f"the assembly graph joins {x[0]} and {y[0]} ({dz / 1e3:.1f} kb between), each the other's "
+                f"nearest end, at free chain ends ({su * bpp / 1e6:.2f} and {sv * bpp / 1e6:.2f} Mb); Hi-C end "
+                f"contact " + ("n/a" if hic is None else f"{hic:.2f}"))
+        enough = hic is not None and hic >= min_hic
         k = frozenset({(u, eu), (v, ev)})
         if k in have:
-            have[k].reason += "; " + what
+            j = have[k]
+            j.reason += "; " + what
+            if not j.accepted and enough and _link(chains, u, v, eu, ev):
+                j.accepted, j.reason = True, j.reason + "; joined"
             continue
-        if hic is not None and hic >= min_hic:
+        if enough:
             ok = _link(chains, u, v, eu, ev)
-            j = Join(u, eu, v, ev, hic, 0.0, ok, what + ("; joined" if ok else
-                                                         "; an end is already joined by contact: not made"))
+            joins.append(Join(u, eu, v, ev, hic, 0.0, ok, what + ("; joined" if ok else "; an end is taken: not made")))
         else:
-            j = Join(u, eu, v, ev, hic if hic is not None else 0.0, 0.0, False,
-                     what + f"; below {min_hic:.2f}: not made")
-        joins.append(j)
+            joins.append(Join(u, eu, v, ev, hic if hic is not None else 0.0, 0.0, False,
+                              what + f"; below {min_hic:.2f}: not made"))
 
 
 def _graph_rejoins(graph, raw, proposals, ratio=2.0, floor=0.3):
@@ -718,8 +757,8 @@ def curate_single(pt, hap_params=None, place_params=None, unloc_min_px=3, cov_lo
     lies between them) is not cut on contact (misjoins, weak junctions, inversion ends) and gets
     no insertion by contact; a contig called a haplotig that the graph cannot go round (the only
     path through there) is not cut out (curator, 2026-11-28: popping a bubble is fine, over-purging
-    is not); joins the graph makes between free scaffold ends are made with enough Hi-C end
-    contact (`graph_join_hic`); a join the graph and Hi-C both put elsewhere is flagged.
+    is not); joins the graph makes between free chain ends, after the joins by contact, are
+    made with enough Hi-C end contact (`graph_join_hic`, `_graph_joins`); a join the graph and Hi-C both put elsewhere is flagged.
     """
     th = single_thresholds(level)
     orient_strict = th["orient_strict"] if orient_strict is None else orient_strict
@@ -1061,7 +1100,10 @@ def curate_single(pt, hap_params=None, place_params=None, unloc_min_px=3, cov_lo
         big_haps.append((name, h, u, rc))
 
     if graph is not None and do_joins:
-        _graph_joins(graph, raw, pt, joins, chains, inv_units, th["graph_join_hic"])
+        skip = set(inv_units) | {idx[n] for n in places} | {u for _, _, u, _ in big_haps} \
+            | {idx[n] for n, h in haps.items() if h.call in ("haplotig_high", "haplotig_medium")} \
+            | {int(pt.orig_scaffold[h.start_px]) for h in contig_haps}
+        _graph_joins(graph, raw, pt, joins, chains, skip, th["graph_join_hic"])
     possible = []        # scaffold indices flagged as borderline haplotigs (vertPaint tag only)
     moved = {}           # scaffold index -> (kind, anchor index, after_px, strand)
     decisions = []

@@ -420,6 +420,7 @@ class GraphView:
 
     def __init__(self, pt, eg, layout, small_px=150, max_join_bp=300_000, min_object_bp=1_000_000):
         self.pt, self.eg, self.layout = pt, eg, layout
+        self.max_join_bp, self.min_object_bp = max_join_bp, min_object_bp
         idx = {n: i for i, n in enumerate(pt.names)}
         bpp = pt.bp_per_pix
         sc_bp = {sc: layout.place[lst[-1]].end for sc, lst in layout.scaffolds.items()}
@@ -452,6 +453,35 @@ class GraphView:
             done.add(frozenset([e, f]))
             self.free_joins.append(dict(a=sc, a_end=self._end(sc, e), b=free[f], b_end=self._end(free[f], f),
                                         bp=dz, ends=(e, f)))
+
+    def exit_at(self, scaffold, bp, end, tol):
+        """The contig exit at a piece end of YaHS scaffold `scaffold`: end h (the piece starts at
+        `bp`; leaving its first contig backwards) or t (it ends at `bp`). None unless a contig
+        boundary lies within `tol` bp (a cut inside a contig has no graph end)."""
+        best = None
+        for c in self.layout.scaffolds.get(scaffold, []):
+            p = self.layout.place[c]
+            d = abs((p.start if end == "h" else p.end) - bp)
+            if d <= tol and (best is None or d < best[0]):
+                best = (d, c)
+        if best is None:
+            return None
+        o = self.layout.place[best[1]].orient
+        return (best[1], FLIP[o] if end == "h" else o)
+
+    def mate(self, e, margin=2.0, floor=10_000):
+        """(bp between, exit) of the contig end the graph joins exit `e` to: each the other's
+        nearest, within max_join_bp, and unambiguous from both (the next end at least `margin`
+        times as far, `floor` bp at least). None otherwise."""
+        r = self.eg.nearest(*e)
+        if not r or r[0][0] > self.max_join_bp or (len(r) > 1 and r[1][0] <= margin * max(r[0][0], floor)):
+            return None
+        f = (r[0][1], r[0][2])
+        back = self.eg.nearest(*f)
+        if not back or (back[0][1], back[0][2]) != tuple(e) or \
+                (len(back) > 1 and back[1][0] <= margin * max(back[0][0], floor)):
+            return None
+        return r[0][0], f
 
     def _end(self, sc, e):
         """'h' or 't': which end of YaHS scaffold sc the contig exit e is."""
