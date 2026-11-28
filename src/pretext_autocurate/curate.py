@@ -588,7 +588,7 @@ def _free_ends(chains, units):
     return out
 
 
-def _graph_joins(graph, raw, pt, joins, chains, skip, min_hic, min_px=150):
+def _graph_joins(graph, raw, pt, joins, chains, skip, min_hic, min_px=150, small=None):
     """Joins the graph makes between free chain ends, after the joins by contact: at each free
     end of a chain (or of a piece in none) that is a contig end, the graph's mate
     (`GraphView.mate`: each the other's nearest, unambiguously); made when that mate is a free
@@ -596,7 +596,13 @@ def _graph_joins(graph, raw, pt, joins, chains, skip, min_hic, min_px=150):
     is an object (`graph.min_object_bp`), and the Hi-C end contact reaches `min_hic`; reported
     as a join not made otherwise. Closest pairs first. Units in `skip` (rearranged, to be
     placed, haplotigs) take no part. Appended to `joins` (a contact join row with the same
-    ends gets the note, and is made if it was not); `chains` updated."""
+    ends gets the note, and is made if it was not); `chains` updated.
+
+    `small` ({unit: Placement}): pieces under `min_px`, too small to place well by contact, that
+    may join a free end of a chain of `graph.min_object_bp` on the graph alone (curator,
+    2026-11-28: an unambiguous path with contigs too small to see or orient well is placed),
+    unless the contact map places them clearly elsewhere (localised, best/next 2, another
+    scaffold). Returns {piece name: evidence} for those joined."""
     from .graphcheck import HiC
     from .join import Join
     npx, bpp = pt.scaffold_npix, pt.bp_per_pix
@@ -624,12 +630,28 @@ def _graph_joins(graph, raw, pt, joins, chains, skip, min_hic, min_px=150):
 
     have = {frozenset({(j.a, j.a_end), (j.b, j.b_end)}): j for j in joins}
     H = HiC(raw, graph.layout)
+    attached = {}
     for dz, x, y, u, eu, v, ev in sorted(cand):
         su, sv = size(u), size(v)
-        if min(su, sv) < min_px or max(su, sv) * bpp < graph.min_object_bp:
+        if max(su, sv) * bpp < graph.min_object_bp:
             continue
         ku, kv = _find_chain(chains, u), _find_chain(chains, v)
         if ku is not None and ku == kv:
+            continue
+        if min(su, sv) < min_px:
+            t, o = (u, v) if su < sv else (v, u)
+            if small is None or t not in small or _find_chain(chains, t) is not None:
+                continue
+            pl = small[t]
+            ko = _find_chain(chains, o)
+            mates = {pt.parent_of(pt.names[w])[0] for w, _ in chains[ko]} if ko is not None else {pt.parent_of(pt.names[o])[0]}
+            what = (f"the assembly graph joins {x[0]} and {y[0]} ({dz / 1e3:.1f} kb between), each the other's nearest "
+                    f"end, unambiguously: {pt.names[t]} ({int(npx[t])} px) at a free end of a chain of "
+                    f"{max(su, sv) * bpp / 1e6:.2f} Mb")
+            if pl.call == "localised" and pl.ratio >= 2 and pt.parent_of(pl.anchor)[0] not in mates:
+                continue                        # the contact map places it clearly elsewhere
+            if _link(chains, u, v, eu, ev):
+                attached[pt.names[t]] = (what, pt.names[o])
             continue
         hic = H.join(x, y)
         what = (f"the assembly graph joins {x[0]} and {y[0]} ({dz / 1e3:.1f} kb between), each the other's "
@@ -649,6 +671,80 @@ def _graph_joins(graph, raw, pt, joins, chains, skip, min_hic, min_px=150):
         else:
             joins.append(Join(u, eu, v, ev, hic if hic is not None else 0.0, 0.0, False,
                               what + f"; below {min_hic:.2f}: not made"))
+    return attached
+
+
+def _graph_junction_pieces(graph, groups, pieces, min_bp):
+    """Small pieces the assembly graph places at the junctions of the final layout (after joins,
+    inversions and insertions): the tool's own junctions and the chain ends, which the joins
+    pass could not see (icParCrui scaffold_1525 at an end of scaffold_1 6.40-7.86 Mb, reversed
+    in place; scaffold_1756 next to scaffold_1462, inserted by contact).
+
+    groups: [(size bp, {parent scaffolds}, [(left exit, right exit) per segment, in output
+    order])], exits as `GraphView.exit_at` gives them (None: no contig end there). pieces: {unit:
+    (head exit, tail exit, scaffold the contact map places it clearly at or None)}, small pieces
+    free to place. From each side of a junction (and outwards from each end of a group of
+    `min_bp` or more) the graph's mates are followed while they are ends of such pieces (each the
+    other's nearest, unambiguously: `GraphView.mate`); the path is kept when it ends on the other
+    side of the junction ('closed'), at a chain end or where the graph goes no further
+    unambiguously; dropped when it leads to another contig, or reaches a piece the map places
+    elsewhere. Returns {(group, k): [(unit, strand, text)]}, to go after segment k (-1: before the
+    first), in output order."""
+    at = {}
+    for t, (xh, xt, _) in pieces.items():
+        for x, e in ((xh, "h"), (xt, "t")):
+            if x is not None:
+                at[x] = (t, e)
+    used, out = set(), {}
+
+    def walk(x, y, home, rightward):
+        """Pieces from exit x outwards until y: ([(unit, strand, kb)], how)."""
+        path, cur = [], x
+        while cur is not None:
+            m = graph.mate(cur)
+            if m is None:
+                return path, "open"
+            if y is not None and m[1] == y:
+                return path, "closed"
+            hit = at.get(m[1])
+            if hit is None:
+                return path, "other"
+            t, e = hit
+            if t in used or any(t == p for p, _, _ in path) or pieces[t][2] not in (None, *home):
+                return path, "other"
+            strand = "+" if (e == "h") == rightward else "-"
+            path.append((t, strand, m[0] / 1e3))
+            cur = pieces[t][1] if e == "h" else pieces[t][0]
+        return path, "open"
+
+    def text(path, how, frm, to):
+        names = " -> ".join(f"{p}{s}" for p, s, _ in path)
+        kb = ", ".join(f"{k:.1f}" for _, _, k in path)
+        end = {"closed": f" and on to {to}, each the other's nearest end, unambiguously",
+               "open": ", each the other's nearest end, unambiguously; the graph goes no further unambiguously"}[how]
+        return f"the assembly graph's way on from {frm}: {names} ({kb} kb between){end}"
+
+    for g, (size, home, segs) in enumerate(groups):
+        if size < min_bp:
+            continue
+        juncs = [(-1, None, segs[0][0])] + [(k, segs[k][1], segs[k + 1][0]) for k in range(len(segs) - 1)] \
+            + [(len(segs) - 1, segs[-1][1], None)]
+        for k, xl, xr in juncs:
+            got = []
+            for x, y, right in ((xl, xr, True), (xr, xl, False)):
+                if x is None:
+                    continue
+                path, how = walk(x, y, home, right)
+                if not path or how == "other":
+                    continue
+                tx = text(path, how, x[0], None if y is None else y[0])
+                used.update(p for p, _, _ in path)
+                got += [(p, s, tx) for p, s, _ in (path if right else path[::-1])]
+                if how == "closed":
+                    break
+            if got:
+                out[(g, k)] = got
+    return out
 
 
 def _graph_rejoins(graph, raw, proposals, ratio=2.0, floor=0.3):
@@ -792,6 +888,12 @@ def curate_single(pt, hap_params=None, place_params=None, unloc_min_px=3, cov_lo
     small_haps = []
     if do_cuts:
         sc, small_haps = small_scaffold_haplotigs(raw, [c.after_px for c in cuts if c.apply], hap_params)
+        # the graph holding the join together keeps the end contig on (icParCrui scaffold_32:
+        # contig_2630_1 called a haplotig, but the graph's only way on from contig_4221_1)
+        for c in sc:
+            _graph_veto(graph, c)
+        kept = {c.after_px for c in sc if c.apply}
+        small_haps = [(lo, hi) for lo, hi in small_haps if lo - 1 in kept or hi - 1 in kept]
         cuts += sc
     # Rearrangements inside a piece: cut tentatively at weak junctions (gaps), and keep a
     # cut only if a piece then fits better somewhere else or the other way round.
@@ -1099,11 +1201,22 @@ def curate_single(pt, hap_params=None, place_params=None, unloc_min_px=3, cov_lo
         joins[:] = [j for j in joins if not ({(j.a, j.a_end), (j.b, j.b_end)} & own)]
         big_haps.append((name, h, u, rc))
 
+    gend = {}            # small pieces the graph joins to a chain end: name -> (evidence, chain unit)
+    small = {}           # pieces under 150 px free for the graph to place: unit -> Placement
     if graph is not None and do_joins:
-        skip = set(inv_units) | {idx[n] for n in places} | {u for _, _, u, _ in big_haps} \
-            | {idx[n] for n, h in haps.items() if h.call in ("haplotig_high", "haplotig_medium")} \
+        hapcall = {idx[n] for n, h in haps.items() if h.call in ("haplotig_high", "haplotig_medium")}
+        # pieces of an applied inversion or overlap are in chains: their outer ends are free chain
+        # ends like any other (icParCrui scaffold_1 6.40 Mb, reversed, then the graph's way on to
+        # scaffold_1525); moved middles and haplotypic copies (in no chain) take no part
+        linked = {u for ch in chains if len(ch) > 1 for u, _ in ch}
+        skip = (set(inv_units) - linked) | {idx[n] for n in places} | {u for _, _, u, _ in big_haps} | hapcall \
             | {int(pt.orig_scaffold[h.start_px]) for h in contig_haps}
-        _graph_joins(graph, raw, pt, joins, chains, skip, th["graph_join_hic"])
+        filled = {q["name"] for f in graph_fills or [] for q in f["pieces"]}
+        small = {idx[n]: pl for n, pl in places.items()
+                 if pl.length_px < 150 and n not in filled and n not in forced and idx[n] not in hapcall
+                 and idx[n] not in inv_units and pt.parent_of(n)[1] == 0
+                 and not (copy_calls.get(pt.parent_of(n)[0]) is not None and copy_calls[pt.parent_of(n)[0]].kind == "copy")}
+        gend = _graph_joins(graph, raw, pt, joins, chains, skip, th["graph_join_hic"], small=small) or {}
     possible = []        # scaffold indices flagged as borderline haplotigs (vertPaint tag only)
     moved = {}           # scaffold index -> (kind, anchor index, after_px, strand)
     decisions = []
@@ -1330,6 +1443,13 @@ def curate_single(pt, hap_params=None, place_params=None, unloc_min_px=3, cov_lo
         if low_ok and pl.call == "localised" and not is_hap:
             ev += (f"; low coverage ({pl.cov:.2f}) but no haplotypic copy in the sequence: sequence one "
                    f"haplotype carries (level allows down to {cov_nocopy:.2f})")
+        if name in gend:
+            what, o = gend[name]
+            row.update(target=o, target_bp=0)
+            if is_hap:
+                ev += "; haplotig call on contact and coverage overruled: the graph's only way on from there"
+            decisions.append(Decision(**row, action="join", confidence="medium", evidence=ev + "; " + what + "; joined"))
+            continue
         if name in gsib:
             f, keep = gsib[name]
             A = int(pt.orig_scaffold[f["after_px"]])
@@ -1478,12 +1598,20 @@ def curate_single(pt, hap_params=None, place_params=None, unloc_min_px=3, cov_lo
         order = lambda x: (x[0], -left_share(x[0], x[1]) if at[x[0]] > 1 else 0, x[1])
         for q, t, kind, strand in sorted(ins, key=order):
             if q >= pos:
-                segs.append((np.arange(pos, q + 1), False))
+                segs.append((np.arange(pos, q + 1), False, s))
                 pos = q + 1
-            segs.append((piece(t, strand), True))
+            segs.append((piece(t, strand), True, t))
         if pos <= a1:
-            segs.append((np.arange(pos, a1 + 1), False))
+            segs.append((np.arange(pos, a1 + 1), False, s))
         return segs
+
+    def group_segments(ch):
+        """A group's segments in output order: [(original pixels, inserted, unit)]."""
+        out = []
+        for s, rev in ch:
+            segs = unit_segments(s)
+            out += [(px[::-1], ins, u) for px, ins, u in reversed(segs)] if rev else segs
+        return out
 
     # Taking a haplotig contig out of a scaffold must not split the chromosome: when no join
     # claimed either flank's free end, the flanks stay together as assembled (xgTylRafi
@@ -1540,22 +1668,69 @@ def curate_single(pt, hap_params=None, place_params=None, unloc_min_px=3, cov_lo
     groups = [ch for ch in chains] + [[(int(s), False)] for s in np.argsort(start)
                                       if npx[s] > 0 and int(s) not in in_chain]
     groups.sort(key=lambda ch: (ch[0][0] in excised and len(ch) == 1, min(start[s] for s, _ in ch)))
-    for u, ch in enumerate(groups, 1):
+    gsegs = [group_segments(ch) for ch in groups]
+    # The graph over the final layout: small pieces it places at the junctions the tool made
+    # (joins, inversions, insertions) and at chain ends (curator, 2026-11-28: an unambiguous path
+    # with contigs too small to see or orient well in the contact map is placed)
+    extra = {}                                  # (group, segment) -> [(unit, strand)] placed after it
+    free = {t: pl for t, pl in small.items() if t not in moved and t not in in_chain and t not in excised}
+    fwd = lambda px: len(px) == 1 or px[1] > px[0]
+    if graph is not None and free:
+        bpp = pt.bp_per_pix
+
+        def exits(u, px):
+            """(left, right) contig exits, in output order, of a segment of unit u over pixels px."""
+            par, off = pt.parent_of(pt.names[u])
+            lo, hi = int(px.min()) - int(start[u]) + off, int(px.max()) + 1 - int(start[u]) + off
+            h = graph.exit_at(par, lo * bpp, "h", 1.5 * bpp)
+            t = graph.exit_at(par, hi * bpp, "t", 1.5 * bpp)
+            return (h, t) if fwd(px) else (t, h)
+
+        pieces = {}
+        for t, pl in free.items():
+            clear = pl.call == "localised" and pl.ratio >= 2
+            pieces[t] = (*exits(t, piece(t, "+")), pt.parent_of(pl.anchor)[0] if clear else None)
+        lay = []
+        for ch, segs in zip(groups, gsegs):
+            if len(ch) == 1 and (ch[0][0] in moved or ch[0][0] in free):
+                lay.append((0, set(), []))
+                continue
+            lay.append((sum(len(px) for px, _, _ in segs) * bpp, {pt.parent_of(pt.names[u])[0] for _, _, u in segs},
+                        [exits(u, px) for px, _, u in segs]))
+        rows = {d.scaffold: d for d in decisions if d.action == "none"}
+        for (g, k), lst in _graph_junction_pieces(graph, lay, pieces, graph.min_object_bp).items():
+            extra[(g, k)] = [(t, st) for t, st, _ in lst]
+            px, _, u = gsegs[g][max(k, 0)]
+            e = int(px[-1]) + (1 if fwd(px) else 0) if k >= 0 else int(px[0]) + (0 if fwd(px) else 1)
+            par, off = pt.parent_of(pt.names[u])
+            for t, st, tx in lst:
+                d = rows.get(pt.names[t])
+                if d is None:
+                    continue
+                d.action, d.target, d.strand = "insert", par, st
+                d.target_bp = int(round((e - int(start[u]) + off) * bpp))
+                d.confidence = "high" if "and on to" in tx else "medium"
+                d.evidence += f"; {tx}: placed there (too small to place or orient by contact)"
+    placed = {t for lst in extra.values() for t, _ in lst}
+    for u, (ch, segs) in enumerate(zip(groups, gsegs), 1):
         s0 = ch[0][0]
+        if len(ch) == 1 and s0 in placed:               # placed by the graph in another group
+            continue
         if len(ch) == 1 and s0 in moved:                # emitted with its anchor instead
             if root(s0)[1] is None:                     # haplotig with no home: tag in place
                 emit(piece(s0, "+"), 0, tags["Haplotig"])
             continue
+        g = u - 1
         # paint only scaffolds that changed (joined, cut, or received pieces)
-        has = len(ch) > 1 or any(s in inserts or s in attach or bool(pt.was_cut[s]) for s, _ in ch)
-        for s, rev in ch:
-            segs = unit_segments(s)
-            if rev:
-                segs = [(px[::-1], ins) for px, ins in reversed(segs)]
-            for px, ins in segs:
-                if ins:
-                    marks.append(sum(map(len, perm)))
-                emit(px, u if has else 0, 0)
+        has = len(ch) > 1 or any(s in inserts or s in attach or bool(pt.was_cut[s]) for s, _ in ch) \
+            or any(k[0] == g for k in extra)
+        items = [(piece(t, st), True) for t, st in extra.get((g, -1), [])]
+        for k, (px, ins, _) in enumerate(segs):
+            items += [(px, ins)] + [(piece(t, st), True) for t, st in extra.get((g, k), [])]
+        for px, ins in items:
+            if ins:
+                marks.append(sum(map(len, perm)))
+            emit(px, u if has else 0, 0)
         for kind in ("Unloc", "Haplotig"):              # at the end of the chromosome
             rest = [x for s, _ in ch for x in attach.get(s, []) if x[2] == kind]
             for q, t, k, strand in sorted(rest, key=lambda x: -npx[x[1]]):     # largest first

@@ -132,6 +132,36 @@ class ChainEndsTest(unittest.TestCase):
                       {**ends("A", "a"), **ends("B", "b"), **ends("C", "c")})
         self.assertIsNone(gv.mate(("A", "+")))                          # two ends as near: ambiguous
 
+    def test_junction_pieces(self):
+        from pretext_autocurate.curate import _graph_junction_pieces
+
+        class G:                                # mates as a symmetric table
+            def __init__(self, pairs):
+                self.m = {}
+                for a, b in pairs:
+                    self.m[a], self.m[b] = (5000, b), (5000, a)
+
+            def mate(self, e):
+                return self.m.get(e)
+        L, R, E = ("L", "+"), ("R", "-"), ("E", "+")
+        pieces = {7: (("p", "-"), ("p", "+"), None), 8: (("q", "-"), ("q", "+"), None),
+                  9: (("z", "-"), ("z", "+"), "far")}
+        groups = [(5e6, {"chr"}, [(None, L), (R, E)])]
+        # L -> p (entered at its head: forward) -> q (entered at its tail: reversed) -> R: closed
+        g = G([(L, ("p", "-")), (("p", "+"), ("q", "+")), (("q", "-"), R)])
+        got = _graph_junction_pieces(g, groups, pieces, 1e6)
+        self.assertEqual([(t, s) for t, s, _ in got[(0, 0)]], [(7, "+"), (8, "-")])
+        self.assertIn("and on to R", got[(0, 0)][0][2])
+        # from the group's last end outwards, and from R leftwards on its own (no way on from L)
+        g = G([(E, ("q", "-")), (R, ("p", "+"))])
+        got = _graph_junction_pieces(g, groups, pieces, 1e6)
+        self.assertEqual([(t, s) for t, s, _ in got[(0, 1)]], [(8, "+")])
+        self.assertEqual([(t, s) for t, s, _ in got[(0, 0)]], [(7, "+")])
+        # a path that leads on to another contig, or to a piece the map places elsewhere: dropped
+        self.assertEqual(_graph_junction_pieces(G([(L, ("p", "-")), (("p", "+"), ("X", "+"))]), groups, pieces, 1e6), {})
+        self.assertEqual(_graph_junction_pieces(G([(L, ("z", "-"))]), groups, pieces, 1e6), {})
+        self.assertEqual(_graph_junction_pieces(G([(L, ("p", "-"))]), groups, pieces, 1e7), {})   # group too small
+
 
 if __name__ == "__main__":
     unittest.main()

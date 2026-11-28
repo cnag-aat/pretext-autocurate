@@ -2880,3 +2880,28 @@ icParCrui2.asm5.fl.asm.gfa (Flye graph, P lines), pgd.fa, purge_dups.log, dups.b
   scaffold_1619 (15.7 kb, under the 150 px floor). The graph joins graph-check finds at the ends
   of the tool's and the curator's chromosomes (5, Hi-C 0.95-1.38) exist only after joins.
   Next: look for graph joins again at the free ends of the chains after the contact joins.
+
+## 2026-11-28 (later): graph joins at chain ends
+
+- run --flye-gfa looks for graph joins at free chain ends after the joins by contact (not only
+  at free YaHS scaffold ends): `GraphView.exit_at` finds the contig end at a piece end (none for
+  a cut inside a contig), `GraphView.mate` the graph's partner (each the other's nearest,
+  unambiguous from both). Two chains of 150 px or more, one of 1 Mb, need graph_join_hic; a
+  piece under 150 px may join a chain end on the graph alone unless the map places it clearly
+  elsewhere, it is a haplotig call or it has a haplotypic copy (gap fills take precedence).
+  Pieces of an applied inversion or overlap offer their outer chain ends; moved middles and
+  haplotypic copies do not.
+- icParCrui: none made, at either level. graph-check on the level 1 output finds three graph
+  joins at chain ends, all with a small piece:
+  - chromosome_18 | chromosome_21 was YaHS's own join contig_2630_1 -> contig_4221_1 in
+    scaffold_32, which the graph confirms; the small-scaffold haplotig check had cut contig_2630_1
+    off as a haplotig (line 1.00, coverage 0.52), and that path had no graph veto. Now it has:
+    flag_cut, kept together (and the haplotig piece no longer tagged).
+  - scaffold_1525 (15.7 kb): the graph's only way on from contig_1188_1's start (14.1 kb).
+    The tool reverses scaffold_1 6.40-7.86 Mb in place, so that start is joined to the next
+    piece, not free: scaffold_1525 would be an insertion at a junction the tool made.
+  - scaffold_1756 (10 kb): the graph's way on from scaffold_1462 (19.6 kb), itself placed by
+    contact later in the pass. Neither case is a chain end at join time; both need a graph pass
+    over the junctions the tool makes (after inversions and placement).
+- Scores unchanged against savestate_12 (level 1: 56/84 supported, 89/130 reproduced; level
+  0.5: 35/51, 83/130); one cut fewer at each level (scaffold_32).

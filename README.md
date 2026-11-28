@@ -256,13 +256,18 @@ items after them.
   its Haplotig.
   The graph also guards the rest of the pass. A YaHS join it holds together (the two contigs
   are each other's nearest end, or a small contig lies between them) is not cut on contact
-  (misjoins, weak junctions, inversion ends) and gets no insertion by contact (proposed
-  instead); a contig that looks like a haplotig but that the graph cannot go round (the only
-  copy of that sequence there) is not cut out; after the joins by contact, free chain ends the
-  graph joins (each the other's nearest, unambiguously; a chain of 150 px or more on each side,
-  one of them 1 Mb) are joined with enough Hi-C end contact; and a join both the graph and Hi-C
-  put elsewhere is flagged (`flag_cut`, waypoint) for the curator. Popping a bubble (one
-  allele out) stays allowed.
+  (misjoins, weak junctions, inversion ends, a haplotig contig off a small scaffold's end) and
+  gets no insertion by contact (proposed instead); a contig that looks like a haplotig but that
+  the graph cannot go round (the only copy of that sequence there) is not cut out. After the
+  joins by contact, free chain ends the graph joins (each the other's nearest, unambiguously;
+  chains of 150 px or more, one of them 1 Mb) are joined with enough Hi-C end contact; a piece
+  under 150 px (too small to place or orient by contact) joins a chain end on the graph alone,
+  unless the map places it clearly elsewhere, it is a haplotig call or it has a haplotypic copy.
+  Last, over the final layout, the graph checks the junctions the tool made (joins, inversions,
+  insertions) and the chain ends: small pieces it leads to unambiguously from there, one after
+  another, are placed (inserted, waypoint), unless the path goes on to another contig or the map
+  places a piece clearly elsewhere. A join both the graph and Hi-C put elsewhere is flagged (`flag_cut`, waypoint) for the
+  curator. Popping a bubble (one allele out) stays allowed.
 
 Cuts the sequence placed, and gapless joins, are written to `autocurate.breaks.tsv`. `asm
 --breaks` (and `run --pretext-to-asm`) uses them: a cut moves from its pixel (tens of kb) to
