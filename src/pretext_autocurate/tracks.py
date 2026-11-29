@@ -3,8 +3,8 @@
 Each track can come from the map itself (added with PretextGraph), from a file given on the
 command line (bedgraph or BED), or be computed from `--fasta` by running the external tool.
 Nothing is downloaded; tools are looked for on PATH and in the conda environments
-`pretext-autocurate` and `pretext-autocurate-x86` (Red and PretextGraph are built for Intel
-Macs only and run under Rosetta).
+`pretext-autocurate` and `pretext-autocurate-x86` (bioconda builds Red and PretextGraph for
+Intel Macs only, run under Rosetta; tools/build_red.sh builds a native Red into the first).
 
 Strand convention (telo_scan.py, PretextGraph names "5p_telomere" / "3p_telomere"):
 telo_scan labels empirically, per motif, the strand that is enriched at scaffold starts as
@@ -26,8 +26,9 @@ X86_ENV = "pretext-autocurate-x86"
 
 
 def find_x86_tool(name, explicit=None):
-    """Path of an Intel-only program (Red, PretextGraph), or None: as `find_tool` (explicit,
-    PATH, env `pretext-autocurate`), then the bin of conda env `pretext-autocurate-x86`."""
+    """Path of a program bioconda builds for Intel Macs only (Red, PretextGraph), or None: as
+    `find_tool` (explicit, PATH, env `pretext-autocurate`, where tools/build_red.sh puts a
+    native Red), then the bin of conda env `pretext-autocurate-x86`."""
     exe = find_tool(name, explicit)
     if exe:
         return exe
@@ -257,12 +258,23 @@ def gap_track(pt, bed):
     return out
 
 
+def red_intervals(lines):
+    """BED lines from Red's -frm 2 output. The osx-64 bioconda build writes X.rpt with lines
+    ">name start end"; Red 2018.09.10 (bioconda linux-64, tools/build_red.sh) writes X.bed with
+    "name start end". The intervals are the same (xgTylRafi, docs/PROGRESS.md 2026-11-28)."""
+    for line in lines:
+        c = line.split()
+        if len(c) >= 3:
+            yield f"{c[0].lstrip('>')}\t{c[1]}\t{c[2]}\n"
+
+
 def run_red(fasta, workdir, hap_regex=r"^(H\d+)_", red=None):
     """Red on each haplotype separately (homologous copies would otherwise count as repeats).
     Returns one BED of repeat intervals for the whole assembly (cached)."""
     exe = find_x86_tool("Red", red)
     if exe is None:
-        raise RuntimeError("Red not found (PATH, conda env 'pretext-autocurate-x86'); install it with "
+        raise RuntimeError("Red not found (PATH, conda envs 'pretext-autocurate', 'pretext-autocurate-x86'); "
+                           "build it into the active env with tools/build_red.sh (native; needs GNU g++), or "
                            "CONDA_SUBDIR=osx-64 conda create -n pretext-autocurate-x86 -c conda-forge -c bioconda red")
     os.makedirs(workdir, exist_ok=True)
     bed = os.path.join(workdir, "red.repeats.bed")
@@ -272,7 +284,7 @@ def run_red(fasta, workdir, hap_regex=r"^(H\d+)_", red=None):
     tmp = bed + ".tmp"                          # renamed when complete: an interrupted run is not cached
     with open(tmp, "w") as out:
         for hap, path in sorted(parts.items()):
-            # Red takes a directory of genome FASTA files (-gnm) and writes one .rpt per file (-rpt).
+            # Red takes a directory of genome FASTA files (-gnm) and writes one file per genome (-rpt).
             gnm, rpt = os.path.join(workdir, f"red_{hap}", "gnm"), os.path.join(workdir, f"red_{hap}", "rpt")
             os.makedirs(gnm, exist_ok=True)
             os.makedirs(rpt, exist_ok=True)
@@ -281,14 +293,10 @@ def run_red(fasta, workdir, hap_regex=r"^(H\d+)_", red=None):
                 os.symlink(os.path.abspath(path), link)
             with open(os.path.join(workdir, f"red_{hap}.log"), "w") as log:
                 _run([exe, "-gnm", gnm, "-rpt", rpt, "-frm", "2"], stdout=log, stderr=log)
-            # -frm 2: ">name start end" per repeat; dropping the ">" gives BED.
             for fn in sorted(os.listdir(rpt)):
-                if fn.endswith(".rpt"):
+                if fn.endswith((".rpt", ".bed")):
                     with open(os.path.join(rpt, fn)) as f:
-                        for line in f:
-                            c = line.split()
-                            if len(c) >= 3:
-                                out.write(f"{c[0].lstrip('>')}\t{c[1]}\t{c[2]}\n")
+                        out.writelines(red_intervals(f))
     os.replace(tmp, bed)
     shutil.rmtree(os.path.join(workdir, "split"), ignore_errors=True)   # the per-haplotype copies are large
     return bed

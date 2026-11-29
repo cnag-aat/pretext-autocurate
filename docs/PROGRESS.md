@@ -2905,3 +2905,20 @@ icParCrui2.asm5.fl.asm.gfa (Flye graph, P lines), pgd.fa, purge_dups.log, dups.b
     over the junctions the tool makes (after inversions and placement).
 - Scores unchanged against savestate_12 (level 1: 56/84 supported, 89/130 reproduced; level
   0.5: 35/51, 83/130); one cut fewer at each level (scaffold_32).
+
+## 2026-11-29: native Red on Apple silicon
+
+- Bioconda has Red for linux-64 (2018.09.10) and osx-64 (05/22/2015) only. `tools/build_red.sh`
+  (from chicle) builds upstream commit 8fce7b1 (2018-09-10) with Homebrew g++-16 and OpenMP
+  into the active env (12 s); in env `pretext-autocurate` `find_tool` finds it before the x86
+  env, and `_run` runs it without `arch -x86_64`. It links Homebrew gcc's libstdc++ / libgomp.
+- The 2018 build writes -frm 2 output as X.bed ("name start end"), the 2015 build as X.rpt
+  (">name start end"). `run_red` read only .rpt, so the native build gave an empty repeat track;
+  `red_intervals` now reads both.
+- Same output: xgTylRafi hap2 (1.55 Gb) through `run_red` with each build, 1,679,838 intervals,
+  854.2 Mb (55.0%), byte-identical BEDs; the repeat track on the map (65,536 px) identical.
+  A 20 Mb piece of it: 20,378 intervals, identical.
+- Run times (Apple silicon MacBook): xgTylRafi native 1093 s alone (8.4 GB peak), x86 under
+  Rosetta 1489 s in `run_red` (including the FASTA split); the 20 Mb piece 10.7 s vs 17.8 s.
+  About 1.3x on a whole assembly, not the 2-3x of small inputs. `-cor` threads go over genome
+  files, one per haplotype here, so they do not help.

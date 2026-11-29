@@ -38,6 +38,17 @@ Tiara (`--tiara`) pins pytorch 1.7, so it goes in an environment of its own, fou
 
 The biocontainer (`quay.io/biocontainers/tiara`) works too: put a `tiara` wrapper on `PATH`.
 
+Red (the repeat track, computed by default with `--fasta`) and PretextGraph (`--add-tracks`)
+are looked for on `PATH`, then in the `pretext-autocurate` environment, then in one named
+`pretext-autocurate-x86`. On Linux, `conda install -c bioconda red pretextgraph`. Bioconda
+builds both for Intel Macs only, so on Apple silicon build Red natively into the active
+environment (it needs GNU g++ with OpenMP, and links Homebrew gcc's libraries, so keep gcc
+installed), and put PretextGraph in an Intel environment, run under Rosetta:
+
+    brew install gcc
+    tools/build_red.sh        # Red 2018.09.10 from source into $CONDA_PREFIX/bin
+    CONDA_SUBDIR=osx-64 conda create -n pretext-autocurate-x86 -c conda-forge -c bioconda pretextgraph
+
 ## Quick start
 
 Two haplotypes (scaffolds named `H1_...` / `H2_...`), the recommended way: give the maps
@@ -285,7 +296,7 @@ in PretextView keeps its pixel position. `<name>.exact_edits.tsv` lists what was
 | `--paf`, `--small-paf` | use existing alignments instead (H2 against H1, and small scaffolds against the whole assembly) |
 | `--busco-table H1=hap1.full_table.tsv --busco-table H2=hap2.full_table.tsv` | existing BUSCO results (one per haplotype, or one on the diploid assembly): tie-breaker for HAP1, false-duplication candidates. Never decisive alone |
 | `--busco-lineage`, `--miniprot-paf` | let the tool find BUSCO genes itself (slow) |
-| `--repeats BED`, `--no-red`, `--red` | **With `--fasta` the tracks come from the sequence:** gaps from its runs of N (in place of the map's gap track), telomeres from telo_scan (below), repeats from Red, run on each haplotype and cached in the work directory (about 25 min for a 2.7 Gb assembly, 21 min for icLarUrsu's 1.8 Gb under Rosetta). `--repeats BED` gives the repeats instead; `--no-red` skips them; `--red` makes a missing Red an error (otherwise a warning). The map's own tracks serve only without `--fasta` |
+| `--repeats BED`, `--no-red`, `--red` | **With `--fasta` the tracks come from the sequence:** gaps from its runs of N (in place of the map's gap track), telomeres from telo_scan (below), repeats from Red, run on each haplotype and cached in the work directory (a native build, `tools/build_red.sh`: 18 min for xgTylRafi's 1.55 Gb on an Apple silicon laptop; bioconda's Intel build under Rosetta: 25 min for the same, about 25 min for a 2.7 Gb assembly, 21 min for icLarUrsu's 1.8 Gb; both find the same repeats). `--repeats BED` gives the repeats instead; `--no-red` skips them; `--red` makes a missing Red an error (otherwise a warning). The map's own tracks serve only without `--fasta` |
 | `--telomere-motif MOTIF` | the telomere motif for the bundled telo_scan.py (CNAG), e.g. TTAGGG vertebrates, TTAGG most arthropods. **With `--fasta`, telo_scan runs and decides by default** (telomeres by strand; a few minutes for a 4 Gb assembly, cached); without this option the motif is detected from the ends of the largest scaffolds (the unit forming the most tandem arrays at both starts and ends; the run prints the evidence and records the motif in `run.txt`). The map's own telomere track is kept in the map and used only with `--telomere-from-map`, with no `--fasta`, or when no motif is found. `--telomere-5p/3p` take existing telo_scan bedgraphs |
 | `--add-tracks`, `--no-add-tracks` | a copy of each map (`MAP.tracks.pretext`, with its own savestate) with the tracks computed in the run, for viewing in PretextView (needs PretextGraph): **written by default whenever a track was computed** (gaps from the FASTA, telomeres, repeats, coverage from the BAM); `--add-tracks` also for the BUSCO and sex chromosome tracks alone (`sex_chromosome`: 2 hemizygous, 1 the rest of a sex-linked stretch; `par`: 2 PAR, 1 candidate); `--no-add-tracks` never. The computed tracks carry the names PretextView toggles in extension mode (`X`): `5p_telomere` (5, also outside it), `3p_telomere` (3), `gap` (G), `coverage` (C), `repeat_density` (R). The map's own tracks stay, under their own names, so the two can be compared and either switched off (icLarUrsu's own are `GAPs`, `ONTcov`, `TELOMERES`); where the map already has a track of one of those exact names (e.g. a CLAWS map's `gap`, `5p_telomere`), it is renamed `map_NAME` in the copy. A rerun reuses the computed tracks from the work directory (tied to the FASTA: another FASTA there makes them be computed again); `--keep-map-tracks gap,telomere,repeat,coverage` (or `all`) computes none of those and uses the map's own, e.g. when the map is a `.tracks.pretext` from an earlier run. The bedgraphs are in `OUT_DIR/tracks/` or the work directory in any case |
 | `--sex-system SYSTEM` | the species' sex chromosome system, if known (`XY`, `ZW`, `X0`, `Z0`, `X1X2Y`, `XY1Y2`, `Z1Z2W`, `ZW1W2`): tags the sex chromosome copies `X`/`Y`, `Z`/`W`, `X1`/`X2` ... |

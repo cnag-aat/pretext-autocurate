@@ -152,6 +152,16 @@ class TestRenameGraphs(unittest.TestCase):
                 self.assertTrue(np.array_equal(x, y))
 
 
+class TestRedOutput(unittest.TestCase):
+    def test_both_formats(self):
+        """-frm 2 of the osx-64 bioconda Red (X.rpt, ">name") and of Red 2018.09.10 (X.bed,
+        tools/build_red.sh) give the same BED."""
+        rpt = [">s1\t0\t1652\n", ">s1\t4400\t4431\n", "\n"]
+        bed = ["s1\t0\t1652\n", "s1\t4400\t4431\n"]
+        self.assertEqual(list(tracks.red_intervals(rpt)), bed)
+        self.assertEqual(list(tracks.red_intervals(bed)), bed)
+
+
 class TestKeepMapTracks(unittest.TestCase):
     def test_parse(self):
         import types

@@ -277,7 +277,7 @@ def _load_tracks(a, pt):
                 print(f"telomeres: running telo_scan.py for {motif} (cached in {work})", file=sys.stderr)
                 files.update(tracks.run_telo_scan(a.fasta, work, motif, a.telo_scan, a.threads))
                 a.telomere_source = f"telo_scan {motif}"
-        # Red runs whenever there is sequence (cached; icLarUrsu 1.8 Gb: 21 min under Rosetta),
+        # Red runs whenever there is sequence (cached; xgTylRafi 1.55 Gb: 18 min native, 25 under Rosetta),
         # unless a repeat BED is given or --no-red
         if a.red and not a.fasta and not a.repeats:
             sys.exit("error: --red needs --fasta (or give --repeats BED)")
