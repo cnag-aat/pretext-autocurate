@@ -25,8 +25,10 @@ it with your own curation, and send feedback (GitHub issue template "Tester feed
 Or, with Python >= 3.10 and numpy available: `pip install -e .`. minimap2 (and miniprot for
 `--busco-lineage`) are only needed when the tool aligns sequence itself; they are looked
 for on `PATH`, then in a conda environment named `pretext-autocurate`. To build the final
-assembly files (`asm`, `run --pretext-to-asm`), also install pretext-to-asm:
-`pip install git+https://github.com/sanger-tol/agp-tpf-utils`.
+assembly files (`asm`, `run --pretext-to-asm`), also install pretext-to-asm from the
+team's fork [pretext-to-asm-plus](https://github.com/cnag-aat/pretext-to-asm-plus) (the upstream sanger-tol/agp-tpf-utils
+version is refused): `pip uninstall tola-agp-tpf-utils` if it is installed, then
+`pip install git+https://github.com/cnag-aat/pretext-to-asm-plus`.
 
 Tiara (`--tiara`) pins pytorch 1.7, so it goes in an environment of its own, found by name
 (`tiara`, or `tiara-x86`), or give `--tiara-path`:
@@ -89,7 +91,7 @@ through `precur/autocurate.review.tsv`.
 | `autocurate.breaks.tsv` | with `--fasta` (both modes): cuts placed to the base by the sequence and gapless joins, for `asm --breaks` |
 | `work/` | cached alignments (reused on the next run) |
 | `tracks/` | bedgraphs of the evidence tracks (sex chromosomes, PARs, telomeres by strand, ...) |
-| `assembly/` | with `--pretext-to-asm`: pretext-to-asm's files (FASTA and AGP per haplotype, chromosome lists, ...), plus `<name>.graph_edits.tsv` (every gap closed, filled or left, and contigs placed, with the reason) and `<name>.gapfills.fa` (gap fills) when the hifiasm graphs are given; `asm` writes the same into its `--out-dir` |
+| `assembly/` | with `--pretext-to-asm`: pretext-to-asm's files, `<name>.1.hap1.fa` / `.agp` / `.chromosome.list.csv` per haplotype (`<name>.1.primary.*` in single mode), `<name>.1.haplotigs.*`, `.contaminants.*`, `.false_duplicates.*`, `.chr_report.csv`, `.log`, plus `<name>.graph_edits.tsv` (every gap closed, filled or left, and contigs placed, with the reason) and `<name>.gapfills.fa` (gap fills) when the hifiasm graphs are given; `asm` writes the same into its `--out-dir` |
 
 In the savestate:
 
@@ -316,16 +318,20 @@ savestates are the best way to improve the rules.
 
 `asm` builds the assembly files from a savestate (typically yours, after review) without
 exporting from PretextView: it writes the AGP PretextView would export and runs
-pretext-to-asm from [sanger-tol/agp-tpf-utils](https://github.com/sanger-tol/agp-tpf-utils)
-on it (FASTA and AGP per haplotype, chromosome lists, unlocs, haplotigs; Tree of Life
-naming). `run --pretext-to-asm` does the same for the pre-curation itself, in
-`OUT_DIR/assembly/`. Options: `--asm-name` (default: the FASTA name up to its first dot),
-`--asm-args "..."` (passed on, e.g. `--autosome-prefix SUPER_`). pretext-to-asm is not
-bundled: `pip install git+https://github.com/sanger-tol/agp-tpf-utils`; it writes a `.fai`
-next to the FASTA if there is none. Scaffolds too short to have a pixel in the map are not
-in a PretextView export; the tool's AGP lists them at the end, tagged `HAP1`/`HAP2` by
-their `H1_`/`H2_` prefix, so they join their haplotype instead of forming separate `h1`
-and `h2` assemblies.
+pretext-to-asm on it, from the team's fork [pretext-to-asm-plus](https://github.com/cnag-aat/pretext-to-asm-plus) of
+sanger-tol/agp-tpf-utils (FASTA and AGP per haplotype, chromosome lists, unlocs,
+haplotigs; Tree of Life naming; chromosomes numbered by length without their unlocs;
+unplaced sequence in its haplotype's files). `run --pretext-to-asm` does the same for the
+pre-curation itself, in `OUT_DIR/assembly/`. A single-haplotype map (single mode, or a
+savestate without HAP1/HAP2 tags for `asm`) gives one `primary` assembly
+(pretext-to-asm `--haploid`), whatever the sequence names. Options: `--asm-name`
+(default: the FASTA name up to its first dot), `--asm-args "..."` (passed on, e.g.
+`--autosome-prefix SUPER_`; `pretext-to-asm --help` lists them). pretext-to-asm is not
+bundled: `pip install git+https://github.com/cnag-aat/pretext-to-asm-plus` (after `pip uninstall tola-agp-tpf-utils`); it writes a
+`.fai` next to the FASTA if there is none. Scaffolds too short to have a pixel in the map
+are not in a PretextView export; the tool's AGP lists them at the end, tagged
+`HAP1`/`HAP2` by their `H1_`/`H2_` prefix (the fork would also place them by prefix) and
+`Contaminant` when they are non-target.
 
 `graph-check` tests every join between two contigs against an assembly graph (Flye's
 `assembly_graph.gfa`, or hifiasm's contig and unitig graphs): the joins of the YaHS AGP the

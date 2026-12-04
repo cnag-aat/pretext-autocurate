@@ -1,4 +1,4 @@
-"""Final assembly files from a curated layout, with pretext-to-asm (sanger-tol/agp-tpf-utils).
+"""Final assembly files from a curated layout, with pretext-to-asm (cnag-aat/pretext-to-asm-plus).
 
 pretext-to-asm turns the input assembly FASTA and PretextView's AGP export into the curated
 assembly (FASTA + AGP per haplotype, chromosome lists, unlocs, haplotigs, contaminants ...),
@@ -7,8 +7,15 @@ than reimplemented: its naming rules are maintained there, and it streams the se
 through a .fai index (this tool never holds the sequence in memory). The AGP it is given is
 written by `layout.write_agp`, which mirrors PretextView's export exactly.
 
-Install: pip install git+https://github.com/sanger-tol/agp-tpf-utils
-(or uv tool install 'git+https://github.com/sanger-tol/agp-tpf-utils').
+pretext-to-asm-plus is the team's fork of sanger-tol/agp-tpf-utils: unplaced sequence stays
+in its haplotype's files, chromosomes are numbered without their unlocs, `--haploid` gives
+one assembly for a single-haplotype map, and input from an earlier curation (SUPER_* names)
+is handled. Its output files are named <name>.<version>.<part> (hap1, hap2, primary,
+haplotigs, contaminants, false_duplicates, short). The upstream version is refused, since
+it lacks `--haploid`.
+
+Install: pip install git+https://github.com/cnag-aat/pretext-to-asm-plus
+(after `pip uninstall tola-agp-tpf-utils` if the upstream version is installed).
 """
 import collections
 import os
@@ -19,7 +26,15 @@ import sys
 
 from .homology import find_tool
 
-INSTALL = "pip install git+https://github.com/sanger-tol/agp-tpf-utils"
+INSTALL = ("pip uninstall tola-agp-tpf-utils; "
+           "pip install git+https://github.com/cnag-aat/pretext-to-asm-plus")
+
+
+def is_plus(path):
+    """Is the pretext-to-asm at `path` the fork (pretext-to-asm-plus), which has --haploid?"""
+    env = dict(os.environ, PAGER="cat")
+    r = subprocess.run([path, "--help"], stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env)
+    return "--haploid" in (r.stdout or "")
 
 
 def default_name(fasta):
@@ -29,19 +44,27 @@ def default_name(fasta):
     return re.split(r"\.", base, maxsplit=1)[0] or "assembly"
 
 
-def run_pretext_to_asm(fasta, agp, out_dir, name=None, version=1, exe=None, extra=""):
+def run_pretext_to_asm(fasta, agp, out_dir, name=None, version=1, exe=None, extra="", haploid=False):
     """Run pretext-to-asm on `fasta` and the PretextView-style `agp`; outputs go to
-    `out_dir` as <name>.<version>.* (pretext-to-asm names them per haplotype and kind).
+    `out_dir` as <name>.<version>.<part>.* (hap1, hap2 ... or primary, haplotigs, ...).
     `extra`: further pretext-to-asm options as one string (e.g. "--autosome-prefix SUPER_").
-    Returns the command run. Raises RuntimeError with the install hint if the program is
-    missing, or with its log tail if it fails. Note: pretext-to-asm writes a .fai (and an
-    .agp) next to the FASTA if they are missing or older."""
+    `haploid`: a single-haplotype map, one 'primary' assembly whatever the sequence names
+    (pretext-to-asm --haploid). Returns the command run. Raises RuntimeError with the install
+    hint if the program is missing or is the upstream version, or with its log tail if it
+    fails. Note: pretext-to-asm writes a .fai (and an .agp) next to the FASTA if they are
+    missing or older."""
     path = find_tool("pretext-to-asm", exe)
     if path is None:
         raise RuntimeError(f"pretext-to-asm not found (on PATH or in the pretext-autocurate conda env); install it with: {INSTALL}")
+    if not is_plus(path):
+        raise RuntimeError(f"{path} is the upstream pretext-to-asm (sanger-tol/agp-tpf-utils); this tool needs the "
+                           f"fork pretext-to-asm-plus: {INSTALL}")
     os.makedirs(out_dir, exist_ok=True)
     out = os.path.join(out_dir, f"{name or default_name(fasta)}.{version}.fa")
-    cmd = [path, "--assembly", fasta, "--pretext", agp, "--output", out] + shlex.split(extra or "")
+    more = shlex.split(extra or "")
+    if haploid and "--haploid" not in more:
+        more.append("--haploid")
+    cmd = [path, "--assembly", fasta, "--pretext", agp, "--output", out] + more
     print("running: " + " ".join(shlex.quote(c) for c in cmd), file=sys.stderr)
     r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True)
     if r.returncode != 0:
@@ -53,7 +76,7 @@ def run_pretext_to_asm(fasta, agp, out_dir, name=None, version=1, exe=None, extr
 
 
 def build(fasta, agp, out_dir, name=None, exe=None, extra="", gfa=(), yahs_agp=(), names=None, utg_gfa=None,
-          fill_gaps=False, breaks=None):
+          fill_gaps=False, breaks=None, haploid=False):
     """The assembly files from a PretextView-style AGP, with the hifiasm graph when given
     (`gfa`: contig GFAs, `yahs_agp`: YaHS AGPs, both lists): bridge contigs are put into
     their gaps before pretext-to-asm, and gaps between graph-linked contig ends are closed in
@@ -65,7 +88,9 @@ def build(fasta, agp, out_dir, name=None, exe=None, extra="", gfa=(), yahs_agp=(
 
     `breaks`: rows of a run's breaks.tsv (breaks.read): cuts are moved to their exact base in
     the AGP before pretext-to-asm, and gapless joins are made in its output after the graph
-    edits; both are listed in OUT_DIR/<name>.exact_edits.tsv."""
+    edits; both are listed in OUT_DIR/<name>.exact_edits.tsv.
+
+    `haploid`: a single-haplotype map (run_pretext_to_asm)."""
     from . import graph as G
     name = name or default_name(fasta)
     os.makedirs(out_dir, exist_ok=True)
@@ -130,7 +155,7 @@ def build(fasta, agp, out_dir, name=None, exe=None, extra="", gfa=(), yahs_agp=(
         for row, done, note in B.refine_cuts(agp, refined, breaks, tol_bp=int(2 * res) + 2):
             exact_rows.append(dict(kind="cut", where=f"{row['scaffold']}:{row['bp']}", done=done, note=note))
         agp = refined
-    run_pretext_to_asm(fasta, agp, out_dir, name, exe=exe, extra=extra)
+    run_pretext_to_asm(fasta, agp, out_dir, name, exe=exe, extra=extra, haploid=haploid)
     if gfa and yahs_agp:
         fills = {}
         for path in sorted(os.listdir(out_dir)):

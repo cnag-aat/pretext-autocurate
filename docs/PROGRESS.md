@@ -2905,3 +2905,19 @@ icParCrui2.asm5.fl.asm.gfa (Flye graph, P lines), pgd.fa, purge_dups.log, dups.b
     over the junctions the tool makes (after inversions and placement).
 - Scores unchanged against savestate_12 (level 1: 56/84 supported, 89/130 reproduced; level
   0.5: 35/51, 83/130); one cut fewer at each level (scaffold_32).
+
+## 2026-12-04: pretext-to-asm-plus, the team's fork of pretext-to-asm
+
+- New repository cnag-aat/pretext-to-asm-plus (fork of sanger-tol/agp-tpf-utils 1.4.4): untagged
+  (unplaced) sequence goes to the haplotype of its name prefix instead of extra h1/h2
+  assemblies; chromosomes numbered by the superscaffold length without unlocs; `--haploid`;
+  input from an earlier curation (SUPER_* names: haplotype read correctly, unplaced sequences
+  keeping old SUPER/unloc/haplotig names renamed scaffold_N); output files
+  <name>.<version>.<part> (hap1, hap2, primary, haplotigs, contaminants, false_duplicates,
+  short); info.yaml on request; several bugs fixed; help rewritten. Troglobisium (qq_shrapnel
+  AGP, unpainted tags stripped): 10 files instead of 17, same total sequence, HAP1 numbering by
+  superscaffold length (upstream had 5 chromosomes out of order).
+- `asm.py` / `cli.py`: the fork is required (`asm.is_plus`: its help has `--haploid`; upstream is
+  refused with the install hint, before the long run for `run --pretext-to-asm`). `--haploid` is
+  passed in single mode and by `asm` for a savestate without HAP1/HAP2 tags. Installed in the
+  pretext-autocurate env from GitHub (upstream uninstalled); environment.yml lists it.

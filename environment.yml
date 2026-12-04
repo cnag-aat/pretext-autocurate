@@ -12,3 +12,5 @@ dependencies:
   - pip
   - pip:
       - -e .
+      # pretext-to-asm (asm, run --pretext-to-asm): the team's fork of sanger-tol/agp-tpf-utils
+      - git+https://github.com/cnag-aat/pretext-to-asm-plus

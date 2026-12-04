@@ -349,14 +349,18 @@ Validation, so the rules keep improving
    inside multi-piece painted scaffolds, paint-display tags dropped; before, `vertPaint`
    reached the AGP, which pretext-to-asm would read as a haplotype). One deliberate
    departure: scaffolds too short for a pixel are appended, unpainted, tagged HAP1/HAP2
-   by their H1_/H2_ prefix; otherwise pretext-to-asm puts them in extra "h1"/"h2"
-   assemblies (curator: a known nuisance with PretextView exports too). pretext-to-asm
-   1.4.1 runs end to end on the tool's Troglobisium and owl results (PROGRESS). Still to
+   by their H1_/H2_ prefix; otherwise upstream pretext-to-asm put them in extra "h1"/"h2"
+   assemblies (curator: a known nuisance with PretextView exports too). Since 2026-12-04
+   the tool needs the team's fork cnag-aat/pretext-to-asm-plus (upstream is refused), which
+   places untagged sequence by its prefix itself, numbers chromosomes without their unlocs,
+   takes `--haploid` (passed in single mode, or by `asm` for a savestate without HAP tags)
+   and handles input from an earlier curation. pretext-to-asm runs end to end on the
+   tool's Troglobisium and owl results (PROGRESS). Still to
    do: compare with a real PretextView export of one savestate (base-pair rounding).
    On the curator's Troglobisium savestate_final pretext-to-asm stops at a 1-pixel
    unpainted piece inside a contig (H2_scaffold_6 25.83-25.90 Mb): "Expecting 2 abutting
    sub fragments but got 1"; a PretextView export would contain the same piece. Either
-   remove the piece in PretextView or report it to sanger-tol/agp-tpf-utils.
+   remove the piece in PretextView or fix it in pretext-to-asm-plus.
 
 Engineering
 15. ~~**Split `allhaps.py`**~~ done 2026-11-17 (`docs/ALLHAPS_SPLIT.md`): the package

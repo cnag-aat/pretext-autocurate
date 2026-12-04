@@ -585,8 +585,12 @@ def cmd_run(a):
     if a.pretext_to_asm:
         if not a.fasta:
             sys.exit("error: --pretext-to-asm needs --fasta (the assembly the maps were made from)")
-        if asm.find_tool("pretext-to-asm", a.pretext_to_asm_path) is None:     # fail before the long run
+        p2a = asm.find_tool("pretext-to-asm", a.pretext_to_asm_path)     # fail before the long run
+        if p2a is None:
             sys.exit(f"error: pretext-to-asm not found; install it with: {asm.INSTALL}")
+        if not asm.is_plus(p2a):
+            sys.exit(f"error: {p2a} is the upstream pretext-to-asm; this tool needs the fork "
+                     f"pretext-to-asm-plus: {asm.INSTALL}")
     for m in a.map:
         if not os.path.exists(m):
             sys.exit(f"error: {m} not found")
@@ -865,7 +869,7 @@ def _maybe_asm(a, agp, out_dir, names, breaks=None):
     try:
         asm.build(a.fasta, agp, os.path.join(out_dir, "assembly"), a.asm_name, exe=a.pretext_to_asm_path,
                   extra=a.asm_args, gfa=a.gfa, yahs_agp=a.yahs_agp if a.gfa else [], names=names, utg_gfa=a.utg_gfa,
-                  fill_gaps=a.fill_gaps, breaks=breaks)
+                  fill_gaps=a.fill_gaps, breaks=breaks, haploid=a.mode == "single")
     except RuntimeError as e:
         sys.exit(f"error: {e}")
     _split_organelles(os.path.join(out_dir, "assembly"), getattr(a, "non_target", ({}, {}))[0])
@@ -903,7 +907,7 @@ def cmd_asm(a):
     try:
         asm.build(a.fasta, agp, a.out_dir, name, exe=a.pretext_to_asm_path, extra=a.asm_args,
                   gfa=a.gfa, yahs_agp=a.yahs_agp, names=pt.names, utg_gfa=a.utg_gfa, fill_gaps=a.fill_gaps,
-                  breaks=bk)
+                  breaks=bk, haploid=not haps)
     except RuntimeError as e:
         sys.exit(f"error: {e}")
     if a.contaminants:
@@ -1071,7 +1075,8 @@ def main(argv=None):
     p.add_argument("--minimap2", help="path to minimap2 (default: PATH, then conda env pretext-autocurate)")
     p.set_defaults(fn=_graph_check)
     p = sub.add_parser("asm", help="savestate -> PretextView-style AGP -> assembly FASTA/AGP files with pretext-to-asm "
-                                   "(sanger-tol/agp-tpf-utils)")
+                                   "(cnag-aat/pretext-to-asm-plus; a savestate without HAP1/HAP2 tags gives one "
+                                   "'primary' assembly, pretext-to-asm --haploid)")
     p.add_argument("--map", required=True)
     p.add_argument("--state", required=True, help="the savestate, e.g. the curator's after review")
     _contam_args(p, asm_only=True)
